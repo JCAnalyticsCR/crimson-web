@@ -226,10 +226,15 @@ def render_snapshot_html(snap: dict, tenant: Tenant, version: int) -> str:
     )
 
 
-def render_pdf(html: str) -> bytes | None:
-    """Devuelve None si WeasyPrint no esta disponible (Windows sin GTK); la API entonces sirve HTML imprimible."""
+def render_pdf(html: str, db: Session | None = None) -> bytes | None:
+    """Devuelve None si WeasyPrint no esta disponible (Windows sin GTK); la API entonces sirve HTML imprimible.
+    db: con la sesion, las fotos de la propia multimedia se leen del almacenamiento y se achican (services/pdf_media.py)
+    en vez de bajarlas por su URL publica en tamano original."""
     try:
         from weasyprint import HTML  # type: ignore
     except Exception:  # noqa: BLE001
         return None
-    return HTML(string=html).write_pdf()
+    from .pdf_media import url_fetcher
+
+    fetcher = url_fetcher(db)
+    return (HTML(string=html, url_fetcher=fetcher) if fetcher else HTML(string=html)).write_pdf()

@@ -2633,7 +2633,7 @@ def survey_report(sid: int, p: Principal = Depends(require("field", "ver")), db:
 
     s = _survey(db, sid, p)
     page = render_survey_html(db, s, p.tenant)
-    pdf = render_pdf(page)
+    pdf = render_pdf(page, db)
     if pdf is None:
         return HTMLResponse(page, headers={"X-PDF-Fallback": "html"})
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="Informe-{s.number}.pdf"'})
@@ -2663,7 +2663,7 @@ def survey_report_send(sid: int, data: ReportSendIn, p: Principal = Depends(requ
 
     page = render_survey_html(db, s, p.tenant, ttl=email_ttl())
     try:
-        pdf = render_pdf(page)
+        pdf = render_pdf(page, db)
     except Exception:  # noqa: BLE001 - un PDF que falla no frena el envio: va el informe imprimible
         pdf = None
     archivo = (f"Informe-{s.number}.pdf", pdf) if pdf else (f"Informe-{s.number}.html", page.encode("utf-8"))

@@ -29,10 +29,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-pdf = ["weasyprint"]
+pdf = ["weasyprint", "pillow"]
 
 [dependency-groups]
-dev = ["pytest", "ruff", "pip-audit", "pytest-xdist==3.8.0"]
+dev = ["pytest", "ruff", "pip-audit", "pytest-xdist==3.8.0", "pillow"]
 
 [tool.ruff]
 line-length = 160

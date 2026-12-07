@@ -1667,7 +1667,7 @@ def levantamiento_informe(sid: int, ctx: AllyCtx = Depends(need("levantamientos"
     team = ctx.scope.team_user_ids()
     # visitantes como en el resto del portal: su equipo con nombre completo; de Crimson, solo el nombre de pila
     page = render_survey_html(db, s, ctx.p.tenant, visitor_name=lambda uid, name: name if uid in team else _first(name))
-    pdf = render_pdf(page)
+    pdf = render_pdf(page, db)
     if pdf is None:
         return HTMLResponse(page, headers={"X-PDF-Fallback": "html"})
     return Response(pdf, media_type="application/pdf", headers={"Content-Disposition": f'inline; filename="Informe-{s.number}.pdf"'})
