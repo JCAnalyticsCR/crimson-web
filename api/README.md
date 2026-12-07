@@ -269,7 +269,9 @@ emisión.
 - **Corridas.** Cada tarea deja su corrida en `task_run` (señales de Celery). Un reintento programado (autoretry) no
   cuenta como falla. Si una falla, un correo a quien opera la plataforma (administradores de la empresa operadora y
   `OPS_ALERT_EMAILS`), como máximo uno por tarea y por día. Los textos de error no llevan correos, cédulas, llaves ni
-  el DETAIL de Postgres (y en producción el engine corre con `hide_parameters`).
+  el DETAIL de Postgres (y en producción el engine corre con `hide_parameters`). El correo de Salud purga a diario:
+  30 días en general (fallas incluidas), 2 días el latido, el beat y las corridas de las tareas frecuentes (cada 15 min
+  o menos, `FREQUENT_TASKS` en `app/tasks/salud.py`) que terminaron bien sin trabajo.
 - **`GET /health/deep`**: latido del worker (`salud.latido`, cada 5 min) y del beat (fila `salud.beat` al despachar el
   latido: una tarea larga que deja el latido en la cola no da un 503 falso), correo configurado en el worker, ENV,
   existencias de Eurocomp (< 8 h, solo si el refresco corrió alguna vez), correos fallidos en 24 h, tipo de cambio

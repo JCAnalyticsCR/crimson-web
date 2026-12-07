@@ -87,6 +87,10 @@ import gzip
 import hashlib
 import json
 import logging
+import subprocess
+import sys
+import threading
+import time
 import weakref
 from datetime import UTC, datetime
 from decimal import Decimal
@@ -341,25 +345,135 @@ def mark_hidden(db: Session, tid: int, shown: set[int], now: datetime) -> None:
     db.execute(update(Product).where(*base, Product.hidden_since.is_not(None), not_(and_(*published))).values(hidden_since=None, **keep))
 
 
+# Quien rearma un snapshot VIEJO que encontro el api. None (produccion): request_rebuild (encolar; el worker lo arma
+# en un proceso hijo). Las pruebas lo cambian por un rearmado en linea (tests/conftest.py) para ver el cambio en la
+# misma peticion, como el modo "eager" de Celery; las de este comportamiento lo dejan en None.
+rearmar_viejo = None
+
+
 def get_or_rebuild(db: Session, tid: int) -> tuple[bytes, str]:
-    """Lee el snapshot de la DB; si no existe lo arma (con candado simple). Devuelve (gz, version)."""
+    """Lee el snapshot de la DB. Devuelve (gz, version).
+
+    Costo (12/2026): armar el snapshot recorre todo el catalogo y la memoria del proceso que lo arma sube y no vuelve
+    (api de 237 a 350-400 MB). Por eso el api ya no lo arma cuando esta viejo: sirve el ultimo (unos segundos o minutos
+    atrasado) y pide el rearmado (request_rebuild); el worker lo arma en un proceso hijo (rebuild_in_child) y la revision
+    periodica del worker (store.snapshot_al_dia) lo atrapa si el pedido no llego. Solo si NO hay ninguno (primera vez de
+    la empresa) lo arma aqui mismo: la tienda nunca queda sin snapshot."""
 
     from ..models import StoreSnapshot, Tenant
     from .supplier_sync import trim_memory
 
     row = db.scalar(select(StoreSnapshot).where(StoreSnapshot.tenant_id == tid))
-    t = db.get(Tenant, tid)
-    st = (t.settings or {}) if t is not None else {}
-    # la API no tiene la cola del worker: si algo visible cambio despues de armarlo (catalog_v > snapshot_cv), la
-    # siguiente visita lo rearma una vez; 20 s de margen juntan varios guardados seguidos en un solo armado
-    stale = row is not None and is_stale(row, st)
-    if row is None or row.gz is None or stale:
+    if row is None or row.gz is None:
         rebuild(db, tid)
         trim_memory()  # armar el snapshot toca todo el catalogo: la memoria vuelve al sistema
         row = db.scalar(select(StoreSnapshot).where(StoreSnapshot.tenant_id == tid))
+    else:
+        t = db.get(Tenant, tid)
+        st = (t.settings or {}) if t is not None else {}
+        # algo visible cambio despues de armarlo (catalog_v > snapshot_cv o dirty_at > built_at); 20 s de margen juntan
+        # varios guardados seguidos en un solo armado
+        if is_stale(row, st):
+            if rearmar_viejo is not None:
+                rearmar_viejo(db, tid)
+                row = db.scalar(select(StoreSnapshot).where(StoreSnapshot.tenant_id == tid))
+            else:
+                request_rebuild(tid)
     if row is None or row.gz is None:
         raise RuntimeError(f"no se pudo armar el snapshot para empresa {tid}")
     return row.gz, row.version
+
+
+# ---------------------------------------------------------------- rearmado fuera de los procesos que viven siempre
+PEDIDO_CADA_S = 60  # el api pide el rearmado de una empresa como maximo una vez por minuto (por proceso)
+_pedidos: dict[int, float] = {}
+_pedidos_lock = threading.Lock()
+_cola_app = None
+_aviso_cola = False
+
+
+def request_rebuild(tid: int) -> bool:
+    """El api encontro el snapshot viejo: pide al worker que lo rearme (store.rebuild_snapshot con solo_si_viejo) SIN
+    esperar: el envio va en un hilo aparte y con tiempos cortos, nunca retiene la visita. Como maximo un pedido por
+    empresa por minuto. Si la cola no responde, la revision periodica del worker (store.snapshot_al_dia) lo rearma
+    igual. Devuelve si mando el pedido (False = ya habia uno reciente)."""
+    ahora = time.monotonic()
+    with _pedidos_lock:
+        if ahora - _pedidos.get(tid, -PEDIDO_CADA_S) < PEDIDO_CADA_S:
+            return False
+        _pedidos[tid] = ahora
+    threading.Thread(target=_enviar, args=(tid,), name=f"snapshot-{tid}", daemon=True).start()
+    return True
+
+
+def _cola():
+    """App de Celery solo para PUBLICAR (el api no consume tareas): el broker de REDIS_URL, sin reintentos largos."""
+    global _cola_app
+    if _cola_app is None:
+        from celery import Celery
+
+        from ..core.config import settings
+
+        app = Celery("crimson-api-snapshot", broker=settings.redis_url, set_as_current=False)
+        app.conf.update(
+            broker_connection_retry=False,
+            broker_connection_retry_on_startup=False,
+            broker_connection_max_retries=0,
+            broker_connection_timeout=3,
+            broker_transport_options={"socket_connect_timeout": 3, "socket_timeout": 3, "max_retries": 0},
+        )
+        _cola_app = app
+    return _cola_app
+
+
+def _enviar(tid: int) -> None:
+    global _aviso_cola
+    try:
+        _cola().send_task("store.rebuild_snapshot", args=[tid], kwargs={"solo_si_viejo": True}, retry=False)
+    except Exception as e:  # noqa: BLE001 - la revision periodica del worker lo rearma igual
+        if not _aviso_cola:
+            _aviso_cola = True
+            log.warning("No se pudo pedir el rearmado del snapshot a la cola (%s): lo hara la revision periodica del worker", type(e).__name__)
+
+
+def needs_rebuild(db: Session, tid: int) -> bool:
+    """Para el worker: hay que rearmar (no hay snapshot o algo cambio despues del ultimo armado, sin el margen de 20 s)."""
+    from ..models import StoreSnapshot, Tenant
+
+    row = db.scalar(select(StoreSnapshot).where(StoreSnapshot.tenant_id == tid))
+    if row is None or row.gz is None:
+        return True
+    t = db.get(Tenant, tid)
+    return is_stale(row, (t.settings or {}) if t is not None else {}, margin_s=-1)
+
+
+def rebuild_in_child(tid: int, solo_si_viejo: bool = False, timeout: int = 900) -> dict:
+    """Arma el snapshot en un proceso hijo (python -m app.tools.snapshot_rebuild), el mismo patron que _run_tool del
+    worker para Eurocomp: el sistema recupera TODA la memoria del hijo al terminar y el worker no crece con el catalogo.
+    Devuelve la ultima linea JSON del hijo; si falla, RuntimeError con el final de stderr."""
+    args = [sys.executable, "-m", "app.tools.snapshot_rebuild", str(int(tid))]
+    if solo_si_viejo:
+        args.append("--solo-si-viejo")
+    r = subprocess.run(args, capture_output=True, text=True, timeout=timeout, check=False)  # noqa: S603
+    if r.returncode != 0:
+        raise RuntimeError(f"app.tools.snapshot_rebuild fallo (codigo {r.returncode}): {(r.stderr or '').strip()[-500:]}")
+    ultima = (r.stdout.strip().splitlines() or ["{}"])[-1]
+    try:
+        return json.loads(ultima)
+    except ValueError:
+        return {"raw": ultima[-200:]}
+
+
+def stale_tenants(db: Session) -> list[int]:
+    """Empresas activas con un snapshot ya armado que quedo viejo (la revision periodica del worker). Las que nunca
+    armaron uno no entran: la primera visita lo arma."""
+    from ..models import StoreSnapshot, Tenant
+
+    out = []
+    for row, t in db.execute(select(StoreSnapshot, Tenant).join(Tenant, Tenant.id == StoreSnapshot.tenant_id).where(Tenant.active)).all():
+        if row.gz is not None and is_stale(row, t.settings or {}):
+            out.append(t.id)
+    return out
 
 
 def _utc(d: datetime | None) -> datetime | None:

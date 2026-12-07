@@ -305,8 +305,9 @@ def test_snapshot_tamanio_gz(client, auth, db_session, capsys):
 
 
 def test_snapshot_se_rearma_solo_si_cambio_algo_en_el_panel(client, auth, db_session):
-    """La API no tiene la cola del worker: el endpoint del snapshot lo rearma cuando catalog_v es mas nuevo que el
-    del ultimo armado (y pasaron mas de 20 s), sin depender de que el worker atienda store.rebuild_snapshot."""
+    """El snapshot se rearma cuando catalog_v es mas nuevo que el del ultimo armado (y pasaron mas de 20 s). Aqui con el
+    rearmado en linea de las pruebas (conftest); el de produccion (sirve el viejo y lo pide al worker) esta en
+    test_tienda_snapshot_fuera.py."""
     from datetime import UTC, datetime, timedelta
 
     from app.models import StoreSnapshot

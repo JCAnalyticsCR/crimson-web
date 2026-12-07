@@ -12,7 +12,10 @@
 - Correo diario de Salud (salud.correo_diario, 07:00 CR): las revisiones de /health/deep, las tareas que fallaron en
   24 h y el correo de la empresa operadora, a quien opera la plataforma. Los administradores de las demas empresas
   reciben solo el bloque de la suya (conteos filtrados por empresa; nunca errores de tareas ni conteos globales).
-  Purga las corridas de mas de 30 dias.
+  Purga las corridas viejas (purge): 30 dias en general (fallas, reintentos y las tareas diarias o semanales), 2 dias
+  el latido y el beat, y 2 dias las corridas de las tareas FRECUENTES (cada 15 min o menos) que terminaron bien SIN
+  trabajo (resumen vacio o todo en cero): eran ~2 000 filas por dia que no dicen nada. Lo que leen /health/deep
+  (latido, beat, corridas de los ultimos 15 min), el correo de Salud (24 h) y el respaldo (respaldo.diario) queda.
 
 Quien opera la plataforma: los administradores de la empresa OPS_TENANT (slug; si no esta, la primera empresa activa) y
 OPS_ALERT_EMAILS (correos separados por coma). Variables de entorno; nunca en el codigo.
@@ -49,6 +52,20 @@ BEAT_TASK = svc.BEAT_TASK
 SELF_RECORDED = frozenset({HEARTBEAT_TASK})  # deja su propia fila (no depende de las señales)
 KEEP = timedelta(days=30)
 KEEP_HEARTBEAT = timedelta(days=2)
+KEEP_IDLE = timedelta(days=2)  # corridas frecuentes que terminaron bien sin trabajo
+# tareas que el beat corre cada 15 min o menos (worker/celery_app.py; test_salud compara esta lista con el beat)
+FREQUENT_TASKS = frozenset(
+    {
+        "hacienda.send_pending",  # cada 2 min
+        "hacienda.poll_status",  # cada 5 min
+        "inventory.expire_reservations",  # cada 5 min
+        "reception.poll_inboxes",  # cada 15 min
+        "mail.retry_outbox",  # cada 15 min
+        "store.payment_reminders",  # cada 15 min
+        "store.sync_card_orders",  # cada 15 min
+        "store.snapshot_al_dia",  # cada 5 min
+    }
+)
 STUCK = timedelta(hours=1)  # corrida sin terminar: el proceso murio a media tarea
 SUMMARY_MAX = 2000
 
@@ -357,12 +374,42 @@ def daily_report(db: Session, now: datetime | None = None) -> int:
     return n
 
 
+def _idle_value(v) -> bool:
+    if v is None or v is False or v == "" or v == [] or v == {}:
+        return True
+    if isinstance(v, bool):
+        return False  # True
+    if isinstance(v, (int, float)):
+        return v == 0
+    if isinstance(v, dict):
+        return all(_idle_value(x) for x in v.values())
+    return False
+
+
+def idle(summary) -> bool:
+    """La corrida no hizo nada: sin resumen o con todo en cero ({"resultado": 0}, {"enviados": 0, "errores": 0}).
+    Un texto, un True, un error o cualquier conteo distinto de cero = hubo trabajo (se guarda 30 dias)."""
+    return _idle_value(summary)
+
+
 def purge(db: Session, now: datetime | None = None) -> int:
+    """Borra las corridas viejas (ver el docstring del modulo). Hace commit; devuelve cuantas borro."""
     now = now or datetime.now(UTC)
     a = db.execute(delete(TaskRun).where(TaskRun.started_at < now - KEEP)).rowcount or 0
     b = db.execute(delete(TaskRun).where(TaskRun.task.in_((HEARTBEAT_TASK, BEAT_TASK)), TaskRun.started_at < now - KEEP_HEARTBEAT)).rowcount or 0
+    # frecuentes que salieron bien sin trabajo: el "sin trabajo" se decide aqui (en Python: el resumen es JSON y se
+    # guarda tal cual 2 dias por si hace falta ver los conteos). Las fallas (ok False) y reintentos (ok None) no entran.
+    candidatas = db.execute(
+        select(TaskRun.id, TaskRun.summary).where(TaskRun.task.in_(FREQUENT_TASKS), TaskRun.ok.is_(True), TaskRun.started_at < now - KEEP_IDLE)
+    ).all()
+    ids = [rid for rid, summary in candidatas if idle(summary)]
+    c = 0
+    for i in range(0, len(ids), 500):
+        c += db.execute(delete(TaskRun).where(TaskRun.id.in_(ids[i : i + 500]))).rowcount or 0
     db.commit()
-    return a + b
+    if c:
+        log.info("task_run: %s corridas frecuentes sin trabajo de mas de 2 dias borradas", c)
+    return a + b + c
 
 
 # ---------- tareas del worker (las pone en el beat worker/celery_app.py) ----------

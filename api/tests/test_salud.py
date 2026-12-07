@@ -575,3 +575,64 @@ def test_migracion_de_corridas_sube_y_baja():
         cols = {c["name"] for c in sa.inspect(conn).get_columns("task_run")}
         assert {"task", "task_id", "started_at", "finished_at", "ok", "summary", "error"} <= cols
     eng.dispose()
+
+
+# ---------- task_run liviano (costo: 2 000 filas por dia que no decian nada) ----------
+def test_las_frecuentes_son_las_del_beat_cada_15_min_o_menos(worker):
+    """FREQUENT_TASKS = las tareas que el beat corre cada 15 min o menos. Si alguien agrega o cambia una, esta prueba lo
+    dice (y decide si sus corridas sin trabajo se guardan 2 dias o 30)."""
+    frecuentes = set()
+    for e in worker.celery.conf.beat_schedule.values():
+        sch = e["schedule"]
+        if len(sch.hour) == 24 and len(sch.minute) >= 4:  # todas las horas y al menos 4 veces por hora
+            frecuentes.add(e["task"])
+    assert frecuentes - {salud.HEARTBEAT_TASK} == set(salud.FREQUENT_TASKS)
+
+
+def test_sin_trabajo():
+    for vacio in (None, {}, {"resultado": 0}, {"resultado": None}, {"enviados": 0, "errores": 0}, {"a": {"b": 0}}, {"x": []}, {"ok": False}):
+        assert salud.idle(vacio), vacio
+    for con_trabajo in ({"resultado": 1}, {"enviados": 0, "errores": 2}, {"recortado": True, "resultado": "…"}, {"x": "texto"}, {"a": {"b": 3}}, {"resultado": 0.5}):
+        assert not salud.idle(con_trabajo), con_trabajo
+
+
+def test_purga_frecuentes_sin_trabajo_a_los_2_dias_y_lo_demas_a_los_30(worker, db_session):
+    now = datetime.now(UTC)
+    hace = lambda **kw: now - timedelta(**kw)  # noqa: E731
+    filas = {
+        "frecuente_vacia_vieja": TaskRun(task="hacienda.send_pending", started_at=hace(days=3), finished_at=hace(days=3), ok=True, summary={"respuestas": 0, "comprobantes": 0}),
+        "frecuente_sin_resumen_vieja": TaskRun(task="inventory.expire_reservations", started_at=hace(days=3), finished_at=hace(days=3), ok=True, summary={"resultado": 0}),
+        "frecuente_vacia_reciente": TaskRun(task="hacienda.send_pending", started_at=hace(hours=30), finished_at=hace(hours=30), ok=True, summary={"respuestas": 0}),
+        "frecuente_con_trabajo": TaskRun(task="hacienda.send_pending", started_at=hace(days=10), finished_at=hace(days=10), ok=True, summary={"respuestas": 2}),
+        "frecuente_fallida": TaskRun(task="mail.retry_outbox", started_at=hace(days=10), finished_at=hace(days=10), ok=False, error="ValueError: x"),
+        "frecuente_reintento": TaskRun(task="reception.poll_inboxes", started_at=hace(days=10), finished_at=hace(days=10), ok=None, summary={"reintento": True}),
+        "diaria_vacia": TaskRun(task="sales.mark_overdue", started_at=hace(days=10), finished_at=hace(days=10), ok=True, summary={"resultado": 0}),
+        "respaldo": TaskRun(task="respaldo.diario", started_at=hace(days=10), finished_at=hace(days=10), ok=True, summary={"filas": 0}),
+        "frecuente_con_trabajo_muy_vieja": TaskRun(task="hacienda.send_pending", started_at=hace(days=31), finished_at=hace(days=31), ok=True, summary={"respuestas": 2}),
+    }
+    db_session.add_all(filas.values())
+    db_session.commit()
+    ids = {k: v.id for k, v in filas.items()}
+    assert salud.purge(db_session, now) == 3
+    quedan = set(db_session.scalars(select(TaskRun.id)))
+    borradas = {k for k, i in ids.items() if i not in quedan}
+    assert borradas == {"frecuente_vacia_vieja", "frecuente_sin_resumen_vieja", "frecuente_con_trabajo_muy_vieja"}
+
+
+def test_lo_que_leen_health_deep_y_el_correo_sigue_despues_de_purgar(client, worker, db_session):
+    """Despues de la purga diaria: /health/deep ve el latido, el beat y el worker ocupado; el correo de Salud cuenta las
+    corridas de 24 h (incluidas las frecuentes sin trabajo)."""
+    now = datetime.now(UTC)
+    salud.heartbeat(db_session, now - timedelta(minutes=2))
+    db_session.add_all(
+        [
+            TaskRun(task="hacienda.send_pending", started_at=now - timedelta(minutes=4), finished_at=now - timedelta(minutes=4), ok=True, summary={"respuestas": 0}),
+            TaskRun(task="hacienda.send_pending", started_at=now - timedelta(hours=3), finished_at=now - timedelta(hours=3), ok=True, summary={"respuestas": 0}),
+        ]
+    )
+    db_session.commit()
+    salud.purge(db_session, now)
+    r = client.get("/health/deep", headers=H)
+    assert r.status_code == 200 and r.json()["checks"]["beat"]["ok"] is True
+    (fila,) = [x for x in salud._runs_24h(db_session, now) if x["task"] == "hacienda.send_pending"]
+    assert fila["total"] == 2 and fila["fallas"] == 0

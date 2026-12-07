@@ -320,7 +320,8 @@ class EmailOutbox(TenantMixin, TimestampMixin, Base):
 class TaskRun(Base):
     """Corrida de una tarea del worker (plan 1.8): cuando empezo y termino, si salio bien, un resumen y el error.
     La llenan las señales de Celery (app/tasks/salud.py); el latido del worker (salud.latido) deja aqui su fila y
-    /health/deep la mira. De la plataforma, no de una empresa (las tareas recorren todas). Se purga a los 30 dias."""
+    /health/deep la mira. De la plataforma, no de una empresa (las tareas recorren todas). Se purga a los 30 dias; el
+    latido, el beat y las corridas frecuentes sin trabajo, a los 2 (app/tasks/salud.py, purge)."""
 
     __tablename__ = "task_run"
     __table_args__ = (Index("ix_task_run_task_started", "task", "started_at"),)

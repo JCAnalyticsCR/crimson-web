@@ -139,16 +139,14 @@ def suppliers_eurocomp_stock() -> dict:
 
 
 @celery.task(name="store.rebuild_snapshot")
-def rebuild_snapshot(tenant_id: int) -> dict:
+def rebuild_snapshot(tenant_id: int, solo_si_viejo: bool = False) -> dict:
     """Rearma el snapshot de la tienda para una empresa. Se encola con countdown 30 s para debounce:
     si llegan varios cambios seguidos solo se ejecuta el ultimo. El snapshot es el JSON gz que sirve
-    el endpoint /snapshot sin tocar ningun producto ORM por peticion."""
-    from app.core.db import SessionLocal
+    el endpoint /snapshot sin tocar ningun producto ORM por peticion. 12/2026: en un proceso hijo (como _run_tool):
+    la memoria de recorrer el catalogo vuelve al sistema. solo_si_viejo: el pedido del api (no arma si ya esta al dia)."""
     from app.services import store_snapshot
 
-    with SessionLocal() as db:
-        store_snapshot.rebuild(db, tenant_id)
-    return {"tenant_id": tenant_id, "ok": True}
+    return {"tenant_id": tenant_id, "ok": True, **store_snapshot.rebuild_in_child(tenant_id, solo_si_viejo=solo_si_viejo)}
 
 
 @celery.task(name="catalog.drafts_generate")
@@ -541,6 +539,8 @@ celery.conf.beat_schedule = {
     "back-in-stock": {"task": "store.back_in_stock", "schedule": crontab(minute=25)},
     "store-payment-reminders": {"task": "store.payment_reminders", "schedule": crontab(minute="8,23,38,53")},
     "store-sync-card-orders": {"task": "store.sync_card_orders", "schedule": crontab(minute="4,19,34,49")},
+    # 12/2026: snapshot viejo que el api no pudo pedir rearmar (lo arma un proceso hijo; sin nada viejo no hace nada)
+    "store-snapshot-al-dia": {"task": "store.snapshot_al_dia", "schedule": crontab(minute="*/5")},
     "warranty-alerts": {"task": "assets.warranty_alerts", "schedule": crontab(hour=7, minute=0, day_of_week="mon")},
     "maintenance-due": {"task": "support.maintenance_due", "schedule": crontab(hour=6, minute=30)},
     "sla-breaches": {"task": "support.sla_breaches", "schedule": crontab(minute=0)},

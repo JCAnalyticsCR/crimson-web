@@ -82,6 +82,18 @@ def _sin_dns(monkeypatch):
     email_check.reset_cache()
 
 
+@pytest.fixture(autouse=True)
+def _snapshot_viejo_en_linea(monkeypatch):
+    """En produccion el api sirve el snapshot viejo y pide el rearmado al worker (store_snapshot.request_rebuild); en
+    las pruebas se rearma en la misma peticion (como el modo eager de Celery) para ver el cambio sin cola. Las pruebas
+    de ese comportamiento (test_tienda_snapshot_fuera.py) lo vuelven a None."""
+    from app.services import store_snapshot
+
+    monkeypatch.setattr(store_snapshot, "rearmar_viejo", lambda db, tid: store_snapshot.rebuild(db, tid))
+    monkeypatch.setattr(store_snapshot, "_enviar", lambda tid: None)  # nunca un broker de verdad
+    store_snapshot._pedidos.clear()
+
+
 @pytest.fixture
 def db_session():
     pg = os.environ.get("TEST_DATABASE_URL")  # opcional: correr la suite contra Postgres real

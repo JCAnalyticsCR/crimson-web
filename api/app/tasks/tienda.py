@@ -172,3 +172,26 @@ def sync_card_orders_task() -> int:
     if n:
         log.info("ONVO: %s pedido(s) con tarjeta confirmados por consulta", n)
     return n
+
+
+@shared_task(name="store.snapshot_al_dia")
+def snapshot_al_dia_task() -> dict:
+    """Cada 5 min: rearma, en un proceso hijo, el snapshot de las empresas que quedo viejo y que nadie pidio rearmar (el
+    api sirve el ultimo y pide el rearmado por la cola; si ese pedido no llego, esto lo atrapa). Sin nada viejo no
+    hace nada (y su corrida en task_run se borra a los 2 dias: app/tasks/salud.py)."""
+    from ..core.db import SessionLocal
+    from ..services import store_snapshot
+
+    with SessionLocal() as db:
+        tids = store_snapshot.stale_tenants(db)
+    hechos, errores = 0, 0
+    for tid in tids:
+        try:
+            if store_snapshot.rebuild_in_child(tid, solo_si_viejo=True).get("rearmado"):
+                hechos += 1
+        except Exception:  # noqa: BLE001 - una empresa no frena a las demas; la proxima corrida reintenta
+            errores += 1
+            log.exception("No se pudo rearmar el snapshot de la empresa %s", tid)
+    if errores and not hechos:
+        raise RuntimeError(f"no se pudo rearmar el snapshot de {errores} empresa(s)")
+    return {"rearmados": hechos, "errores": errores}
