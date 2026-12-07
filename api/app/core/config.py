@@ -45,6 +45,11 @@ class Settings(BaseSettings):
         description="Postgres en staging/produccion (postgresql+psycopg://...). SQLite solo para desarrollo rapido.",
     )
     redis_url: str = "redis://localhost:6379/0"
+    # Conexiones a Postgres por proceso (api, worker, cada herramienta): pool_size abiertas como maximo en reposo +
+    # max_overflow temporales. 2 + 3 = 5 por proceso (antes 5 + 10 de SQLAlchemy): la suma de todos los procesos queda
+    # muy por debajo de max_connections=50 (cuenta en api/app/core/db.py). Ajustables sin desplegar codigo.
+    db_pool_size: int = 2
+    db_max_overflow: int = 3
 
     # Auth
     jwt_secret: str = Field("solo-desarrollo-cambia-esto-en-.env-0123456789", min_length=32)
@@ -183,6 +188,17 @@ class Settings(BaseSettings):
         except (TypeError, ValueError):
             logging.getLogger("crimson.config").warning("EUROCOMP_BODEGA=%r no es un numero: se usa 1", str(v)[:20])
             return 1
+
+    @field_validator("db_pool_size", "db_max_overflow", mode="before")
+    @classmethod
+    def _db_pool(cls, v, info) -> int:
+        # mismo criterio: DB_POOL_SIZE / DB_MAX_OVERFLOW raros no tumban el arranque (se usa el valor por defecto)
+        default, minimo = (2, 1) if info.field_name == "db_pool_size" else (3, 0)
+        try:
+            return min(max(minimo, int(str(v).strip())), 20)
+        except (TypeError, ValueError):
+            logging.getLogger("crimson.config").warning("%s=%r no es un numero: se usa %s", info.field_name.upper(), str(v)[:20], default)
+            return default
 
     @field_validator("hacienda_environment", mode="before")
     @classmethod

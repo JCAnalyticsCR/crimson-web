@@ -23,6 +23,21 @@ except ImportError:  # Windows (no se usa en produccion Railway)
         return 0
 
 
+def rebuild_snapshots(db) -> None:
+    """Rearma el snapshot de la tienda de cada empresa con Eurocomp. Lo usa este proceso despues del catalogo completo y
+    el worker los dias que no toca (suppliers.sync_eurocomp decide antes de lanzar este proceso): el rearmado diario de
+    las 03:17 sigue igual aunque no se llame a Eurocomp. Una empresa que falla no frena a las demas."""
+    from app.services import store_snapshot, supplier_sync
+
+    for t in supplier_sync.targets(db):
+        try:
+            store_snapshot.rebuild(db, t.id)
+        except Exception as exc:  # noqa: BLE001
+            import logging
+
+            logging.getLogger("crimson.tools").warning("snapshot (empresa %s): %s", t.id, exc)
+
+
 def main() -> None:
     from app.core.db import SessionLocal
     from app.services import supplier_sync
@@ -40,15 +55,7 @@ def main() -> None:
 
     # rearmar el snapshot despues del catalogo completo
     with SessionLocal() as db:
-        for t in supplier_sync.targets(db):
-            try:
-                from app.services import store_snapshot
-
-                store_snapshot.rebuild(db, t.id)
-            except Exception as exc:  # noqa: BLE001
-                import logging
-
-                logging.getLogger("crimson.tools").warning("snapshot (empresa %s): %s", t.id, exc)
+        rebuild_snapshots(db)
 
     # ultima linea stdout = JSON que lee el worker como resultado de la tarea
     print(json.dumps({str(k): v for k, v in out.items()} | {"peak_mem_kb": peak_kb}))

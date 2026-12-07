@@ -499,22 +499,37 @@ def sync_tenant(
     return out
 
 
+def _precheck(db: Session, client: SirettClient | None, *, scheduled: bool) -> tuple[list[Tenant], datetime, dict | None]:
+    """Lo que sync_all revisa ANTES de llamar a Eurocomp, en el mismo orden: empresas, credencial, bloqueo 26/27 y, en
+    la pasada diaria del beat, si ya toca (`due`). Devuelve (empresas, ahora, motivo para no llamar o None)."""
+    tenants = targets(db)
+    if not tenants:
+        return tenants, datetime.now(UTC), {"skipped": "ninguna empresa con el proveedor"}
+    if (client or SirettClient.from_settings()) is None:
+        return tenants, datetime.now(UTC), {"skipped": "sin credenciales de Eurocomp"}
+    if any(blocked(t) for t in tenants):  # la credencial es una sola: bloqueada para una, bloqueada para todas
+        log.warning("Eurocomp: %s", BLOCKED_SKIP)
+        return tenants, datetime.now(UTC), {"skipped": BLOCKED_SKIP}
+    now = datetime.now(UTC)
+    if scheduled and not all(due(t, now) for t in tenants):  # la credencial es una sola: manda la consulta mas reciente
+        nxt = max(next_run_at(now, t) for t in tenants)
+        return tenants, now, {"skipped": f"todavía no toca: catálogo completo cada {every_days(tenants[0])} días; próxima {nxt.astimezone(CR):%d/%m %H:%M}"}
+    return tenants, now, None
+
+
+def scheduled_skip(db: Session) -> dict | None:
+    """La pasada diaria del beat (03:17) sin llamar a Eurocomp ni lanzar el proceso hijo: el motivo para no hacer nada
+    hoy (mismo texto que devolveria sync_all(scheduled=True)) o None si toca. Solo lee; no guarda nada."""
+    return _precheck(db, None, scheduled=True)[2]
+
+
 def sync_all(db: Session, client: SirettClient | None = None, *, scheduled: bool = False) -> dict:
     """Catalogo completo cada `every_days` dias (el beat pasa a diario a las 03:17 y aqui se decide si toca): UNA
     descarga aplicada a cada empresa que trabaja con Eurocomp. scheduled=True (la pasada diaria del beat) respeta la
     frecuencia; una llamada directa (pruebas, herramientas) no."""
-    tenants = targets(db)
-    if not tenants:
-        return {"skipped": "ninguna empresa con el proveedor"}
-    if (client or SirettClient.from_settings()) is None:
-        return {"skipped": "sin credenciales de Eurocomp"}
-    if any(blocked(t) for t in tenants):  # la credencial es una sola: bloqueada para una, bloqueada para todas
-        log.warning("Eurocomp: %s", BLOCKED_SKIP)
-        return {"skipped": BLOCKED_SKIP}
-    now = datetime.now(UTC)
-    if scheduled and not all(due(t, now) for t in tenants):  # la credencial es una sola: manda la consulta mas reciente
-        nxt = max(next_run_at(now, t) for t in tenants)
-        return {"skipped": f"todavía no toca: catálogo completo cada {every_days(tenants[0])} días; próxima {nxt.astimezone(CR):%d/%m %H:%M}"}
+    tenants, now, skip = _precheck(db, client, scheduled=scheduled)
+    if skip is not None:
+        return skip
     _mark_global(tenants, now)
     db.commit()
     try:

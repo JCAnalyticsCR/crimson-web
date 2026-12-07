@@ -9,8 +9,10 @@ from __future__ import annotations
 import functools
 import threading
 from pathlib import Path
+from typing import TYPE_CHECKING
 
-import xmlschema
+if TYPE_CHECKING:  # xmlschema (+ elementpath) pesa ~30 MB y ~0,8 s: se importa al validar, no al arrancar el api
+    import xmlschema
 
 BASE = Path(__file__).parent / "xsd" / "esquemas" / "2024" / "v4.4"
 FILES = {
@@ -27,6 +29,8 @@ _lock = threading.Lock()
 def schema(kind: str) -> xmlschema.XMLSchema11:
     if kind not in FILES:
         raise ValueError(f"Esquema desconocido: {kind}")
+    import xmlschema
+
     with _lock:
         return xmlschema.XMLSchema11(str(BASE / FILES[kind]), allow="local")
 
