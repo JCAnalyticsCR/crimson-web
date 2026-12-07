@@ -185,16 +185,22 @@ def suppliers_sync_eurocomp() -> dict:
     supplier_sync.sync_all(scheduled=True) (empresas, credencial, bloqueo 26/27 y `due`). Si no toca se devuelve el
     mismo motivo que daba el hijo y solo se rearma el snapshot de la tienda, que el hijo rearmaba igual todos los dias.
     La frecuencia, el freno de 1 consulta por hora y la pausa por bloqueo no cambian (viven en supplier_sync)."""
+    import logging
+
     from app.core.db import SessionLocal
-    from app.services import supplier_sync
-    from app.tools.eurocomp_sync import rebuild_snapshots
+    from app.services import store_snapshot, supplier_sync
 
     with SessionLocal() as db:
         skip = supplier_sync.scheduled_skip(db)
-        if skip is not None:
-            rebuild_snapshots(db)
+        ids = [t.id for t in supplier_sync.targets(db)] if skip is not None else []
     if skip is not None:
-        supplier_sync.trim_memory()  # armar el snapshot toca todo el catalogo: la memoria vuelve al sistema
+        # el rearmado diario del snapshot sigue (antes lo hacia el hijo de Eurocomp), tambien en un proceso hijo
+        # (store_snapshot.rebuild_in_child): recorrer el catalogo no deja memoria tomada en el worker
+        for tid in ids:
+            try:
+                store_snapshot.rebuild_in_child(tid)
+            except Exception as exc:  # noqa: BLE001 - una empresa que falla no frena a las demas
+                logging.getLogger("crimson.worker").warning("snapshot (empresa %s): %s", tid, exc)
         return skip
     return _run_tool("app.tools.eurocomp_sync", timeout=3600)
 

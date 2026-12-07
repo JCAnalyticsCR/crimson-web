@@ -125,7 +125,8 @@ def test_cerrar_el_worker_no_se_cuelga_si_el_beat_espera_el_candado(monkeypatch)
 def test_horario_sin_cambios_y_worker_sin_beat_como_proceso():
     w = _worker()
     beat = w.celery.conf.beat_schedule
-    assert len(beat) == 32
+    assert len(beat) == 33  # 32 de antes + store.snapshot_al_dia (cada 5 min: rearma el snapshot viejo fuera del api)
+    assert beat["store-snapshot-al-dia"]["task"] == "store.snapshot_al_dia"
     assert beat["suppliers-sync-eurocomp"]["schedule"] == __import__("celery").schedules.crontab(hour=3, minute=17)
     assert beat["salud-latido"]["task"] == "salud.latido"
     cmd = _cmd("worker/Dockerfile")
@@ -314,6 +315,10 @@ def eurocomp_tarea(db_session, auth, monkeypatch):
 
     monkeypatch.setattr(w, "_run_tool", hijo)
     monkeypatch.setattr(eurocomp_sync, "rebuild_snapshots", lambda db: calls.__setitem__("snapshot", calls["snapshot"] + 1))
+    # los dias que no toca, el rearmado diario del snapshot va en un proceso hijo (store_snapshot.rebuild_in_child)
+    from app.services import store_snapshot
+
+    monkeypatch.setattr(store_snapshot, "rebuild_in_child", lambda tid, **kw: calls.__setitem__("snapshot", calls["snapshot"] + 1) or {})
     return w, t, calls, db_session
 
 
