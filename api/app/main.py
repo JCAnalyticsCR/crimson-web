@@ -110,6 +110,11 @@ def create_app() -> FastAPI:
     origins = split_origins(list(settings.cors_origins), list(settings.landing_origins), settings.public_base_url, settings.is_prod)
     log_origins(origins)
     app.add_middleware(SplitCORSMiddleware, origins=origins)
+    from .core.compression import add_compression
+
+    # gzip de JSON y HTML (07/12, trafico de salida). Adentro de request_log: ese middleware entrega todo por partes y
+    # gzip, si lo envolviera, ya no veria el tamano (comprimiria hasta lo minimo y sin Content-Length).
+    add_compression(app)
 
     from fastapi.responses import JSONResponse
 
