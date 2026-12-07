@@ -8,7 +8,7 @@ from __future__ import annotations
 
 import logging
 
-from celery import Celery
+from celery import Celery, bootsteps
 from celery.schedules import crontab
 from celery.signals import setup_logging as celery_setup_logging
 
@@ -38,6 +38,10 @@ connect_signals()  # plan 1.8: cada corrida queda en task_run y un fallo avisa (
 
 celery = Celery("crimson", broker=settings.redis_url, backend=settings.redis_url)
 celery.conf.update(timezone="America/Costa_Rica", enable_utc=True, task_acks_late=True, worker_prefetch_multiplier=1)
+# Costo (07/12): nadie lee el resultado de las tareas (cada corrida ya queda en task_run por las señales de salud). Sin
+# esto cada ejecucion dejaba una llave celery-task-meta-* en Redis (2 061 de 2 099 llaves). La unica que lo guarda es
+# catalog.auto_catalog (ignore_result=False en app/tasks/catalogo.py): el endpoint devuelve su task_id.
+celery.conf.task_ignore_result = True
 # Un solo beat (plan 1.2): horario y candado en Redis (celery-redbeat). Durante un despliegue conviven dos workers con
 # su beat embebido: el nuevo espera el candado y ninguna tarea sale dos veces; el horario ya no vive en /tmp. Si un
 # contenedor muere sin soltarlo, el candado vence solo a los 5 x el intervalo maximo del beat (que lo renueva en cada
@@ -49,6 +53,55 @@ celery.conf.update(
     redbeat_redis_url=settings.redis_url,
     redbeat_lock_timeout=5 * BEAT_MAX_INTERVAL,
 )
+BEAT_STOP_TIMEOUT = 10  # segundos que el cierre del worker espera al hilo del beat (que suelte el candado de redbeat)
+
+
+class BeatEnHilo(bootsteps.StartStopStep):
+    """Beat embebido en un HILO del worker (costo, 07/12). `celery worker --beat` arranca el beat como proceso hijo
+    (fork, copia del worker: ~130 MB en produccion); EmbeddedService(thread=True) es el mismo servicio de Celery en un
+    hilo. Mismo planificador (redbeat), mismo horario (beat_schedule) y mismo candado en Redis: durante un despliegue
+    el beat del contenedor nuevo espera el candado y ninguna tarea sale dos veces.
+
+    Con --beat en la linea de comando se apaga (lo arranca Celery como proceso, como antes) para no tener dos."""
+
+    label = "Beat (hilo)"
+    requires = ("celery.worker.components:Pool",)
+
+    def __init__(self, w, beat=False, **kwargs):
+        self.enabled = not beat
+        super().__init__(w, beat=beat, **kwargs)
+
+    def create(self, w):
+        from celery.beat import EmbeddedService
+
+        # thread=True: Celery usa un intervalo maximo de 1 s para poder detener el hilo enseguida (el candado de redbeat
+        # sigue durando 5 x BEAT_MAX_INTERVAL: lo fija redbeat_lock_timeout)
+        return EmbeddedService(
+            w.app,
+            thread=True,
+            schedule_filename=getattr(w, "schedule_filename", None),
+            scheduler_cls=getattr(w, "scheduler", None) or w.app.conf.beat_scheduler,
+        )
+
+    def start(self, w):
+        log.info("beat: corre en un HILO del worker (EmbeddedService thread=True, %s), no en un proceso aparte", self.obj.service.scheduler_cls)
+        self.obj.start()
+
+    def stop(self, w):
+        # sin esperar indefinidamente: si el hilo sigue esperando el candado (otro contenedor tiene el beat), nunca
+        # llega a su bucle y stop(wait=True) se quedaria colgado. Es un hilo daemon: muere con el proceso.
+        t = self.obj
+        if t is None or not t.is_alive():
+            return
+        t.service.stop(wait=False)
+        t.join(BEAT_STOP_TIMEOUT)
+        if t.is_alive():
+            log.warning("beat: el hilo no termino en %s s (¿esperaba el candado de redbeat?); se cierra con el worker", BEAT_STOP_TIMEOUT)
+
+    terminate = stop
+
+
+celery.steps["worker"].add(BeatEnHilo)
 
 import app.tasks.catalogo  # noqa: E402,F401  publicacion automatica del catalogo de Eurocomp (catalog.auto_catalog)
 import app.tasks.margen  # noqa: E402,F401  guardian de margen (plan 1.12): margin.guard y margin.daily_summary
@@ -124,8 +177,25 @@ def _run_tool(module: str, timeout: int) -> dict:
 
 @celery.task(name="suppliers.sync_eurocomp")
 def suppliers_sync_eurocomp() -> dict:
-    """Catalogo completo de Eurocomp en proceso hijo (lunes 03:17). El SO recupera la RAM al terminar.
-    Sin credenciales no hace nada; un fallo queda en el estado que ve el catalogo de proveedores."""
+    """Catalogo completo de Eurocomp en proceso hijo (el beat pasa a diario a las 03:17; toca cada 3 dias). El SO
+    recupera la RAM del hijo al terminar. Sin credenciales no hace nada; un fallo queda en el estado que ve el catalogo
+    de proveedores.
+
+    Costo (07/12): ANTES de lanzar el hijo (~210 MB, ~3 s) se pregunta si toca, con las mismas revisiones que
+    supplier_sync.sync_all(scheduled=True) (empresas, credencial, bloqueo 26/27 y `due`). Si no toca se devuelve el
+    mismo motivo que daba el hijo y solo se rearma el snapshot de la tienda, que el hijo rearmaba igual todos los dias.
+    La frecuencia, el freno de 1 consulta por hora y la pausa por bloqueo no cambian (viven en supplier_sync)."""
+    from app.core.db import SessionLocal
+    from app.services import supplier_sync
+    from app.tools.eurocomp_sync import rebuild_snapshots
+
+    with SessionLocal() as db:
+        skip = supplier_sync.scheduled_skip(db)
+        if skip is not None:
+            rebuild_snapshots(db)
+    if skip is not None:
+        supplier_sync.trim_memory()  # armar el snapshot toca todo el catalogo: la memoria vuelve al sistema
+        return skip
     return _run_tool("app.tools.eurocomp_sync", timeout=3600)
 
 

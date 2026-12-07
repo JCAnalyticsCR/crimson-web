@@ -15,7 +15,9 @@ from celery import shared_task
 log = logging.getLogger("crimson.catalogo")
 
 
-@shared_task(name="catalog.auto_catalog", bind=True, max_retries=1, default_retry_delay=60)
+# ignore_result=False: la unica tarea que guarda su resultado en Redis (el worker tiene task_ignore_result=True); el
+# endpoint que la encola devuelve su task_id para consultarlo
+@shared_task(name="catalog.auto_catalog", bind=True, max_retries=1, default_retry_delay=60, ignore_result=False)
 def auto_catalog_task(self, tenant_id: int, user_id: int | None = None):
     """Crea productos del catálogo de Eurocomp para las familias activas en auto_catalog.
     Idempotente: no duplica ni vuelve a crear lo que el admin borró u ocultó."""

@@ -245,7 +245,9 @@ emisión.
 - **Un solo beat.** El beat va embebido en el worker con `celery-redbeat`: horario y candado en Redis
   (`--scheduler=redbeat.RedBeatScheduler`; en `celery worker` la opción `-S` es `--statedb`). Durante un despliegue el
   contenedor nuevo espera el candado y ninguna tarea sale dos veces. Si un contenedor muere sin soltarlo, el candado vence
-  a los 5 min (5 × el intervalo máximo de 60 s).
+  a los 5 min (5 × el intervalo máximo de 60 s). Desde el 07/12 el beat corre en un **hilo** del worker (bootstep
+  `BeatEnHilo` en `worker/celery_app.py`, `EmbeddedService(thread=True)`), no como proceso hijo de `--beat` (~130 MB
+  menos): al arrancar el log dice `beat: corre en un HILO del worker`. No agregar `--beat` al comando del worker.
 - **Prueba manual de "dos beats despachan una sola vez"** (criterio de 1.2; la prueba automática
   `test_dos_beats_despachan_una_sola_vez` necesita `REDBEAT_TEST_REDIS_URL` y en el CI se salta):
   1. `docker run --rm -p 6379:6379 redis:7` y, en dos terminales, desde `api/`:
