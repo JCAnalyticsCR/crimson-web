@@ -103,10 +103,15 @@ jobs:
         run: |
           uv sync --frozen
           # salida completa al disco del runner (se borra al final); al log publico solo las lineas de resultado
+          # la multimedia va aparte (media/ del bucket) cifrada SOLO para los custodios: la llave de prueba no la abre. Se
+          # restaura sin sus bytes y se verifica con el sha256 declarado (el cron la verifica cada noche al respaldar).
+          # El codigo de un respaldo anterior al cambio no conoce --sin-media (y su zip trae la multimedia adentro).
+          extra=""
+          if uv run python -m app.tools.restore --help | grep -q -- '--sin-media'; then extra="--sin-media"; fi
           rc=0
-          uv run python -m app.tools.restore "$ZIP" --target "postgresql://crimson:solo_ci_desechable@localhost:5432/restauracion" \
+          uv run python -m app.tools.restore "$ZIP" --target "postgresql://crimson:solo_ci_desechable@localhost:5432/restauracion" $extra \
             > "$RUNNER_TEMP/restauracion/restore.log" 2>&1 || rc=$?
-          grep -E '^(Respaldo |AVISO: respaldo|Esquema creado|Insertadas |OK restaurado|ERROR|VERIFICACION FALLIDA|  - )' \
+          grep -E '^(Respaldo |AVISO: |Esquema creado|Multimedia aparte|Insertadas |OK restaurado|ERROR|VERIFICACION FALLIDA|  - )' \
             "$RUNNER_TEMP/restauracion/restore.log" | cut -c1-300 || true
           echo "restore salio con codigo $rc (codigos en infra/RESPALDO.md seccion 5)"
           exit "$rc"

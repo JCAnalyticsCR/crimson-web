@@ -38,8 +38,10 @@ class Nube:
 
     def __init__(self):
         self.objetos: dict[str, bytes] = {}
+        self.fechas: dict[str, datetime] = {}  # ModTime de cada objeto (por defecto, cuando se subio)
         self.llamadas: list[list[str]] = []
         self.falla: set[str] = set()
+        self.borrados: list[str] = []
         self.en_disco_al_subir: set[str] = set()
 
     def instalar(self, monkeypatch):
@@ -66,6 +68,7 @@ class Nube:
             src, dst = args[2], args[3]
             if dst.startswith("nube:"):
                 self.objetos[dst] = Path(src).read_bytes()
+                self.fechas[dst] = datetime.now(UTC)
                 self.en_disco_al_subir.update(x.name for x in Path(src).parent.iterdir())
             else:
                 Path(dst).write_bytes(self.objetos[src])
@@ -74,6 +77,21 @@ class Nube:
             carpeta, patron = args[-1], args[args.index("--include") + 1]
             nombres = [k[len(carpeta) :] for k in self.objetos if k.startswith(carpeta)]
             return "".join(n + "\n" for n in nombres if "/" not in n and fnmatch.fnmatch(n, patron))
+        if args[1] == "lsjson":
+            raiz = args[-1].rstrip("/") + "/"
+            return json.dumps(
+                [
+                    {"Path": k[len(raiz) :], "Name": k.rsplit("/", 1)[-1], "Size": len(v), "ModTime": self.fechas[k].strftime("%Y-%m-%dT%H:%M:%S.123456789Z")}
+                    for k, v in sorted(self.objetos.items())
+                    if k.startswith(raiz)
+                ]
+            )
+        if args[1] == "cat":
+            return self.objetos[args[2]].decode()
+        if args[1] == "deletefile":
+            self.objetos.pop(args[2])
+            self.borrados.append(args[2])
+            return ""
         raise AssertionError(f"comando no simulado: {args}")
 
 
@@ -216,12 +234,12 @@ def test_respaldo_diario_completo(base_origen, nube, avisos, trabajo, capsys):
     assert resumen["commit"] == "a" * 40 and resumen["fecha_cr"] == "2026-11-01"
     assert ADMIN[0] not in nube.objetos[resumenes[0]].decode()  # el resumen no lleva datos personales
     # el resumen se sube DESPUES de su .age en cada carpeta (si existe el resumen, el cifrado esta completo)
-    subidas = [a[3] for a in nube.llamadas if a[0] == "rclone"]
+    subidas = [a[3] for a in nube.llamadas if a[0] == "rclone" and a[1] == "copyto"]
     assert subidas.index(resumenes[0]) > subidas.index(resumenes[0].replace(".json", ".zip.age"))
     age = next(a for a in nube.llamadas if a[0] == "age")
     assert age[1:5] == ["-r", LLAVE_1, "-r", LLAVE_2]
     # credenciales que solo escriben: ni mirar el destino antes ni leer el objeto despues del PUT (403 = subida fallida)
-    subidas_rclone = [a for a in nube.llamadas if a[0] == "rclone"]
+    subidas_rclone = [a for a in nube.llamadas if a[0] == "rclone" and a[1] == "copyto"]
     assert subidas_rclone and all("--no-check-dest" in a and "--s3-no-head" in a for a in subidas_rclone)
     # mientras se sube, en disco solo queda lo cifrado y el resumen: ni el zip ni la base de verificacion en claro
     assert nube.en_disco_al_subir and all(n.endswith((".zip.age", ".json")) for n in nube.en_disco_al_subir)
@@ -634,7 +652,7 @@ def test_restore_no_muestra_datos_de_las_filas(base_origen, tmp_path, monkeypatc
     """La prueba mensual corre en GitHub Actions de un repo publico: un error al restaurar no puede mostrar valores."""
     z = _zip_de_prueba(tmp_path)
 
-    def _falla(conn, md, zf, m, log=print):
+    def _falla(conn, md, zf, m, log=print, media=None):
         raise error
 
     monkeypatch.setattr(restore_tool.bk, "restore", _falla)
@@ -649,3 +667,291 @@ def test_restore_no_muestra_datos_de_las_filas(base_origen, tmp_path, monkeypatc
     # en una maquina de confianza, el detalle completo
     assert restore_tool.main([str(z), "--target", f"sqlite:///{(tmp_path / 'destino2.db').as_posix()}", "--detalle-error"]) == 6
     assert "persona@ejemplo.com" in capsys.readouterr().err
+
+
+# ---------- multimedia aparte (respaldo incremental) y retencion ----------
+def _agregar_media(url: str, contenidos: list[bytes]) -> list[int]:
+    from app.models import Media, Tenant
+
+    eng = make_engine(url)
+    ids = []
+    with sessionmaker(bind=eng)() as s:
+        tid = s.scalar(sa.select(Tenant.id).order_by(Tenant.id))
+        for i, b in enumerate(contenidos):
+            m = Media(tenant_id=tid, key=f"k-{len(ids)}-{hashlib.sha256(b).hexdigest()[:8]}-{i}", filename=f"f{i}.png", content_type="image/png",
+                      size=len(b), sha256=hashlib.sha256(b).hexdigest(), data=b)
+            s.add(m)
+            s.flush()
+            ids.append(m.id)
+        s.commit()
+    eng.dispose()
+    return ids
+
+
+def _media_en_nube(nube) -> dict[str, bytes]:
+    return {k: v for k, v in nube.objetos.items() if k.startswith(f"{DESTINO}/media/")}
+
+
+def _ultimo_resumen(nube, carpeta="diario") -> dict:
+    clave = max(k for k in nube.objetos if k.startswith(f"{DESTINO}/{carpeta}/") and k.endswith(".json"))
+    return json.loads(nube.objetos[clave])
+
+
+def test_multimedia_se_sube_una_vez_cifrada_y_el_zip_no_la_lleva(base_origen, nube, avisos, trabajo, tmp_path):
+    a, b = b"\x89PNG-uno" * 500, b"\x89PNG-dos" * 700
+    _agregar_media(base_origen, [a, b, a])  # dos filas con el mismo contenido = un solo objeto
+    env = _env(trabajo, RESPALDO_AGE_RECIPIENTS=f"{LLAVE_1},{LLAVE_2}", RESPALDO_AGE_RECIPIENTS_PRUEBA=LLAVE_PRUEBA)
+    assert rd.ejecutar(env, ahora=DOMINGO_1) == rd.OK
+    media = _media_en_nube(nube)
+    shas = sorted(hashlib.sha256(x).hexdigest() for x in (a, b))
+    assert sorted(media) == [f"{DESTINO}/media/{h}.age" for h in shas]
+    for v in media.values():  # cifrado (nunca en claro) y SOLO para los custodios: la llave de prueba no lo abre
+        assert v.startswith(rd.AGE_HEADER) and a not in v and b not in v
+        assert destinatarios(v) == [LLAVE_1, LLAVE_2]
+    r = _ultimo_resumen(nube)
+    assert r["media_objetos"] == shas and r["media_nuevos"] == 2 and r["archivos_aparte"] == 3 and r["verificacion"] == "restaurado"
+    assert r["media_bytes_subidos"] == len(a) + len(b)
+    # el zip (descifrado) lleva la base y la lista, no los bytes
+    cifrado = next(v for k, v in nube.objetos.items() if k.startswith(f"{DESTINO}/diario/") and k.endswith(".zip.age"))
+    zbytes = base64.b64decode(cifrado.split(b"\n", 2)[2])
+    import io
+    import zipfile
+
+    with zipfile.ZipFile(io.BytesIO(zbytes)) as z:
+        man = json.loads(z.read("manifest.json"))
+        assert man["format_version"] == 2 and not any(n.startswith("blobs/media/") for n in z.namelist())
+    assert {x["objeto"] for x in man["external_blobs"].values()} == {f"media/{h}.age" for h in shas}
+    # la multimedia se sube ANTES que el zip y su resumen; nada en claro queda en el disco
+    subidas = [x[3] for x in nube.llamadas if x[0] == "rclone" and x[1] == "copyto"]
+    assert max(subidas.index(k) for k in media) < min(i for i, k in enumerate(subidas) if "/diario/" in k)
+    assert list(trabajo.iterdir()) == []
+
+    # segunda noche: nada nuevo que subir; tercera, un archivo nuevo
+    nube.llamadas.clear()
+    assert rd.ejecutar(env, ahora=DOMINGO_1 + timedelta(days=1)) == rd.OK
+    assert not any(x[0] == "rclone" and x[1] == "copyto" and "/media/" in x[3] for x in nube.llamadas)
+    assert _ultimo_resumen(nube)["media_nuevos"] == 0 and _ultimo_resumen(nube)["media_objetos"] == shas
+    c = b"\x89PNG-tres" * 300
+    _agregar_media(base_origen, [c])
+    nube.llamadas.clear()
+    assert rd.ejecutar(env, ahora=DOMINGO_1 + timedelta(days=2)) == rd.OK
+    nuevos = [x[3] for x in nube.llamadas if x[0] == "rclone" and x[1] == "copyto" and "/media/" in x[3]]
+    assert nuevos == [f"{DESTINO}/media/{hashlib.sha256(c).hexdigest()}.age"]
+    assert _ultimo_resumen(nube)["media_nuevos"] == 1
+
+
+def test_restauracion_desde_el_manifiesto_y_respaldo_viejo(base_origen, nube, avisos, trabajo, tmp_path, monkeypatch, capsys):
+    from app.models import Media
+    from app.tools import backup, media_respaldo
+
+    monkeypatch.setattr(media_respaldo, "correr", nube.correr)
+    monkeypatch.setattr(media_respaldo, "herramienta", lambda nombre: nombre)
+    a, b = b"\x89PNG-uno" * 500, b"\x89PNG-dos" * 700
+    ids = _agregar_media(base_origen, [a, b])
+    assert rd.ejecutar(_env(trabajo), ahora=DOMINGO_1) == rd.OK
+    identidad = tmp_path / "llave-custodio.txt"
+    identidad.write_text("AGE-SECRET-KEY-CUSTODIO", encoding="utf-8")
+    r = prueba.bajar(DESTINO, identidad, tmp_path / "r", max_horas=100000)
+    zip_path = r["zip"]
+
+    # sin la multimedia: se niega (codigo 8) sin tocar la base
+    t0 = f"sqlite:///{(tmp_path / 'r0.db').as_posix()}"
+    assert restore_tool.main([zip_path, "--target", t0]) == 8
+    assert "media_respaldo" in capsys.readouterr().err and not (tmp_path / "r0.db").exists()
+
+    # recuperacion real: bajar y descifrar la multimedia, restaurar con --media y comparar bytes
+    carpeta = tmp_path / "media"
+    assert media_respaldo.main([zip_path, "--dir", str(carpeta), "--identidad", str(identidad), "--destino", DESTINO]) == 0
+    assert sorted(p.name for p in carpeta.iterdir()) == sorted(hashlib.sha256(x).hexdigest() for x in (a, b))
+    t1 = f"sqlite:///{(tmp_path / 'r1.db').as_posix()}"
+    assert restore_tool.main([zip_path, "--target", t1, "--media", str(carpeta)]) == 0
+    eng = make_engine(t1)
+    with eng.connect() as c:
+        got = {i: bytes(d) for i, d in c.execute(sa.select(Media.id, Media.data).where(Media.id.in_(ids)))}
+    eng.dispose()
+    assert got == {ids[0]: a, ids[1]: b}
+
+    # un archivo alterado en la carpeta: la restauracion lo detecta
+    (carpeta / hashlib.sha256(a).hexdigest()).write_bytes(b"otra cosa")
+    t2 = f"sqlite:///{(tmp_path / 'r2.db').as_posix()}"
+    assert restore_tool.main([zip_path, "--target", t2, "--media", str(carpeta)]) == 6
+    # ... y volver a bajar repone solo ese
+    nube.llamadas.clear()
+    assert media_respaldo.main([zip_path, "--dir", str(carpeta), "--identidad", str(identidad), "--destino", DESTINO]) == 0
+    assert sum(1 for x in nube.llamadas if x[0] == "rclone") == 1
+    # un objeto reemplazado en el bucket no pasa
+    clave = f"{DESTINO}/media/{hashlib.sha256(b).hexdigest()}.age"
+    nube.objetos[clave] = nube.objetos[f"{DESTINO}/media/{hashlib.sha256(a).hexdigest()}.age"]
+    otra = tmp_path / "media2"
+    assert media_respaldo.main([zip_path, "--dir", str(otra), "--identidad", str(identidad), "--destino", DESTINO]) == media_respaldo.DESCIFRADO
+    assert not any(p.name.endswith(".parcial") for p in otra.iterdir())
+
+    # prueba mensual (sin la llave de la multimedia): --sin-media restaura y verifica con el sha256 declarado
+    t3 = f"sqlite:///{(tmp_path / 'r3.db').as_posix()}"
+    assert restore_tool.main([zip_path, "--target", t3, "--sin-media"]) == 0
+
+    # un respaldo viejo (formato 1, la multimedia dentro del zip) se restaura como siempre, sin pedir nada
+    viejo = tmp_path / "viejo.zip"
+    assert backup.main(["--salida", str(viejo), "--sin-pg-dump"]) == 0
+    t4 = f"sqlite:///{(tmp_path / 'r4.db').as_posix()}"
+    assert restore_tool.main([str(viejo), "--target", t4]) == 0
+    eng = make_engine(t4)
+    with eng.connect() as c:
+        assert {i: bytes(d) for i, d in c.execute(sa.select(Media.id, Media.data).where(Media.id.in_(ids)))} == {ids[0]: a, ids[1]: b}
+    eng.dispose()
+
+
+def test_verificacion_diaria_restaura_con_la_multimedia(base_origen, nube, avisos, trabajo, monkeypatch):
+    """La verificacion (verificacion=restaurado) sigue restaurando TODO, multimedia incluida, con los archivos en claro de
+    la carpeta temporal: si un archivo no coincide, la corrida falla."""
+    _agregar_media(base_origen, [b"\x89PNG-uno" * 50])
+    llamado = {}
+    original = restore_tool.main
+
+    def _espia(argv=None):
+        llamado["argv"] = list(argv)
+        carpeta = Path(argv[argv.index("--media") + 1])
+        (archivo,) = list(carpeta.iterdir())
+        archivo.write_bytes(b"alterado")
+        return original(argv)
+
+    monkeypatch.setattr(restore_tool, "main", _espia)
+    assert rd.ejecutar(_env(trabajo), ahora=DOMINGO_1) == rd.VERIFICACION
+    assert "--media" in llamado["argv"]
+    # y lo que no coincide no se sube con el nombre de otro contenido (ni el respaldo que lo nombra)
+    assert nube.objetos == {} and list(trabajo.iterdir()) == []
+    (correo,) = avisos["correos"]
+    assert "verificacion" in correo["html"] and "multimedia" in correo["html"]
+
+
+def test_sin_poder_listar_media_se_sube_todo(base_origen, nube, avisos, trabajo, monkeypatch, capsys):
+    _agregar_media(base_origen, [b"\x89PNG-uno" * 50])
+    assert rd.ejecutar(_env(trabajo), ahora=DOMINGO_1) == rd.OK
+
+    def _sin_listar(args, codigo, paso, timeout=1800):
+        if args[0] == "rclone" and args[1] == "lsf":
+            raise rd.Fallo(codigo, paso, "rclone salio con codigo 1: 403 Forbidden")
+        return Nube.correr(nube, args, codigo, paso, timeout)
+
+    monkeypatch.setattr(rd, "correr", _sin_listar)
+    nube.llamadas.clear()
+    assert rd.ejecutar(_env(trabajo), ahora=DOMINGO_1 + timedelta(days=1)) == rd.OK
+    assert "no se pudo listar media/" in capsys.readouterr().err
+    assert _ultimo_resumen(nube)["media_nuevos"] == 1 and _ultimo_resumen(nube)["media_listado"] is False
+    assert len(_media_en_nube(nube)) == 1  # mismo nombre: no ocupa mas
+
+
+def _sembrar_bucket(nube, ahora: datetime, dias: int, media_por_dia=None):
+    """Un bucket con `dias` respaldos diarios (uno por noche hasta ahora), los domingos en semanal/ y los dias 1 en
+    mensual/ y anual/ (enero), con su resumen y la fecha del objeto = la del respaldo."""
+    for d in range(dias):
+        cuando = (ahora - timedelta(days=d)).replace(hour=9, minute=15, second=0, microsecond=0)
+        sello = cuando.strftime("%Y%m%d-%H%M%S")
+        refs = (media_por_dia or {}).get(d, [])
+        for carpeta in rd.carpetas(cuando.date()):
+            resumen = {"formato": rd.FORMATO, "archivo": f"crimson-{sello}.zip.age", "media_objetos": refs} if refs is not None else {"formato": rd.FORMATO}
+            for nombre, datos in ((f"crimson-{sello}.zip.age", rd.AGE_HEADER + b"x" * 1000), (f"crimson-{sello}.json", json.dumps(resumen).encode())):
+                k = f"{DESTINO}/{carpeta}/{nombre}"
+                nube.objetos[k] = datos
+                nube.fechas[k] = cuando
+
+
+def test_retencion_simular_solo_registra(nube, capsys):
+    ahora = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+    _sembrar_bucket(nube, ahora, 40)
+    antes = dict(nube.objetos)
+    r = rd.retencion(DESTINO, None, ahora)  # sin variable = simular
+    assert r["modo"] == "simular" and r["objetos"] > 0 and "borrados" not in r
+    assert nube.objetos == antes and nube.borrados == []
+    out = capsys.readouterr().out
+    assert "RETENCION simular: borraria diario/crimson-" in out and "quedan respaldos" in out
+    assert rd.retencion(DESTINO, "apagada", ahora) == {"modo": "apagada"}
+    assert rd.retencion(DESTINO, "quien-sabe", ahora)["modo"] == "simular"  # un valor raro nunca borra
+    assert nube.borrados == []
+
+
+def test_retencion_aplicar_respeta_las_reglas(nube, capsys):
+    ahora = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+    _sembrar_bucket(nube, ahora, 800)  # mas de dos anos de respaldos diarios
+    r = rd.retencion(DESTINO, "aplicar", ahora)
+    assert r["borrados"] == r["objetos"] > 0
+
+    def _sellos(carpeta):
+        return sorted({k.rsplit("/", 1)[1].split(".")[0] for k in nube.objetos if k.startswith(f"{DESTINO}/{carpeta}/")})
+
+    assert len(_sellos("diario")) == 14 and len(_sellos("semanal")) == 8 and len(_sellos("mensual")) == 12
+    assert _sellos("anual") == ["crimson-20250101-091500", "crimson-20260101-091500"]  # anual/ nunca se toca
+    # cada respaldo que queda esta completo (.zip.age + .json) y el resumen se borro antes que su cifrado
+    for carpeta in ("diario", "semanal", "mensual"):
+        for sello in _sellos(carpeta):
+            assert f"{DESTINO}/{carpeta}/{sello}.json" in nube.objetos and f"{DESTINO}/{carpeta}/{sello}.zip.age" in nube.objetos
+    primero = nube.borrados[0]
+    assert primero.endswith(".json") and nube.borrados[1] == primero.replace(".json", ".zip.age")
+    # el mas reciente de diario es el de hoy
+    assert _sellos("diario")[-1] == "crimson-20261207-091500"
+    # idempotente
+    nube.borrados.clear()
+    assert rd.retencion(DESTINO, "aplicar", ahora)["borrados"] == 0
+
+
+def test_retencion_nunca_borra_lo_reciente_ni_lo_unico(nube):
+    ahora = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+    # el cron estuvo parado 3 meses: el unico diario tiene 90 dias y se conserva (el mas reciente de su carpeta)
+    _sembrar_bucket(nube, ahora - timedelta(days=90), 1)
+    # basura que no es de un respaldo: nunca se toca
+    nube.objetos[f"{DESTINO}/diario/notas.txt"] = b"x"
+    nube.fechas[f"{DESTINO}/diario/notas.txt"] = ahora - timedelta(days=900)
+    r = rd.retencion(DESTINO, "aplicar", ahora)
+    assert r["objetos"] == 0 and nube.borrados == []
+    # 20 corridas hoy (a mano): ninguna se borra (ultimas 48 h aunque pasen de 14); el de hace 90 dias ya sobra
+    for i in range(20):
+        k = f"{DESTINO}/diario/crimson-20261207-{i:02d}0000"
+        for ext in (".zip.age", ".json"):
+            nube.objetos[k + ext] = json.dumps({"formato": rd.FORMATO}).encode()
+            nube.fechas[k + ext] = ahora - timedelta(hours=1)
+    rd.retencion(DESTINO, "aplicar", ahora)
+    assert nube.borrados == [f"{DESTINO}/diario/crimson-20260908-091500.json", f"{DESTINO}/diario/crimson-20260908-091500.zip.age"]
+    assert f"{DESTINO}/diario/notas.txt" in nube.objetos
+
+
+def test_retencion_de_media_solo_lo_que_ningun_respaldo_nombra(nube, capsys):
+    ahora = datetime(2026, 12, 7, 10, 0, tzinfo=UTC)
+    usados, viejo, nuevo_sin_uso = "a" * 64, "b" * 64, "c" * 64
+    # los respaldos de los ultimos 21 dias nombran "usados"; "viejo" ya no lo nombra ninguno; "nuevo_sin_uso" es de ayer
+    _sembrar_bucket(nube, ahora, 21, media_por_dia={d: [usados] for d in range(21)})
+    for sha, edad in ((usados, 30), (viejo, 30), (nuevo_sin_uso, 1)):
+        k = f"{DESTINO}/media/{sha}.age"
+        nube.objetos[k] = rd.AGE_HEADER + b"m"
+        nube.fechas[k] = ahora - timedelta(days=edad)
+    r = rd.retencion(DESTINO, "aplicar", ahora)
+    assert f"{DESTINO}/media/{viejo}.age" in nube.borrados
+    assert f"{DESTINO}/media/{usados}.age" in nube.objetos  # lo nombra un respaldo que se conserva
+    assert f"{DESTINO}/media/{nuevo_sin_uso}.age" in nube.objetos  # de las ultimas 48 h
+    assert r["media"] == 3 and r["media_en_uso"] == 1
+
+    # un respaldo conservado con el resumen ilegible: esa noche no se toca media/
+    k = max(x for x in nube.objetos if "/diario/" in x and x.endswith(".json"))
+    nube.objetos[k] = b"{no es json"
+    viejo2 = "d" * 64
+    nube.objetos[f"{DESTINO}/media/{viejo2}.age"] = b"x"
+    nube.fechas[f"{DESTINO}/media/{viejo2}.age"] = ahora - timedelta(days=30)
+    nube.borrados.clear()
+    r = rd.retencion(DESTINO, "aplicar", ahora)
+    assert f"{DESTINO}/media/{viejo2}.age" in nube.objetos and "media_bloqueada" in r
+    assert "no se borra nada de media/" in capsys.readouterr().err
+
+
+def test_retencion_corre_al_final_del_respaldo_y_queda_en_task_run(base_origen, nube, avisos, trabajo, capsys):
+    _crear_task_run(base_origen)
+    _sembrar_bucket(nube, datetime.now(UTC) - timedelta(days=1), 30)
+    assert rd.ejecutar(_env(trabajo), ahora=DOMINGO_1) == rd.OK
+    out = capsys.readouterr().out
+    assert "RETENCION simular: borraria" in out and nube.borrados == []
+    (corrida,) = _corridas(base_origen)
+    assert corrida["summary"]["retencion"]["modo"] == "simular" and corrida["summary"]["retencion"]["objetos"] > 0
+    assert "media_objetos" not in corrida["summary"]  # en task_run solo conteos
+    # si el respaldo fallo, la retencion no corre
+    nube.falla.add("age")
+    capsys.readouterr()
+    assert rd.ejecutar(_env(trabajo, RESPALDO_RETENCION="aplicar"), ahora=DOMINGO_1 + timedelta(days=1)) == rd.CIFRADO
+    assert "RETENCION" not in capsys.readouterr().out and nube.borrados == []

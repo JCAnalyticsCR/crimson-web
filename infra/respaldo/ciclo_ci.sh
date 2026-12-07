@@ -94,13 +94,35 @@ for f in "$T"/bucket/*/crimson-*.zip.age; do
   esac
 done
 
-echo "== prueba mensual: bajar el ultimo, revisar edad y hashes, descifrar"
+# la multimedia va aparte, una vez por contenido y SOLO para los custodios (la llave de prueba no la abre)
+ls "$T/bucket/media/" | grep -Eq '^[0-9a-f]{64}\.age$'
+for f in "$T"/bucket/media/*.age; do
+  age -d -i "$T/llave-custodio.txt" "$f" >/dev/null
+  if age -d -i "$T/llave-prueba.txt" "$f" >/dev/null 2>&1; then
+    echo "FALLO: la llave de prueba abre media/" >&2
+    exit 1
+  fi
+done
+grep -q '"media_nuevos": 1' "$T"/bucket/diario/*.json
+
+echo "== segunda corrida: la multimedia ya esta en el bucket y no se vuelve a subir; la retencion simula"
+sleep 1
+ANTES="$(ls "$T/bucket/media/" | wc -l)"
+DATABASE_URL="$LECTURA" python -m app.tools.respaldo_diario > "$T/segunda.log"
+grep -q '^RETENCION simular: ' "$T/segunda.log"
+test "$(ls "$T/bucket/media/" | wc -l)" = "$ANTES"
+ULTIMO="$(ls "$T"/bucket/diario/crimson-*.json | sort | tail -n 1)"
+grep -q '"media_nuevos": 0' "$ULTIMO"
+
+echo "== prueba mensual: bajar el ultimo, revisar edad y hashes, descifrar y restaurar SIN la multimedia"
 RESPALDO_AGE_IDENTITY_FILE="$T/llave-prueba.txt" GITHUB_OUTPUT="$T/salida" \
   python -m app.tools.prueba_restauracion --dir "$T/restauracion"
 ZIP="$(sed -n 's/^zip=//p' "$T/salida")"
 test -s "$ZIP"
+python -m app.tools.restore "$ZIP" --target "sqlite:///$T/prueba-mensual.db" --sin-media
 
-echo "== restore en una base vacia (${RESTAURADA%%:*}), misma migracion que el codigo"
-python -m app.tools.restore "$ZIP" --target "$RESTAURADA"
+echo "== recuperacion real (custodio): bajar y descifrar la multimedia y restaurar en una base vacia (${RESTAURADA%%:*})"
+python -m app.tools.media_respaldo "$ZIP" --dir "$T/media" --identidad "$T/llave-custodio.txt"
+python -m app.tools.restore "$ZIP" --target "$RESTAURADA" --media "$T/media"
 
-echo "OK ciclo completo del respaldo (${LECTURA%%:*} -> ${RESTAURADA%%:*}): backup -> verificacion -> age -> rclone -> descarga -> descifrado -> restore"
+echo "OK ciclo completo del respaldo (${LECTURA%%:*} -> ${RESTAURADA%%:*}): backup -> verificacion -> age -> rclone -> multimedia aparte -> descarga -> descifrado -> restore"

@@ -4,21 +4,31 @@ Ver infra/RESPALDO.md seccion 4 (configuracion) y seccion 5 (prueba de restaurac
     python -m app.tools.respaldo_diario                  # respalda, verifica, cifra, sube y avisa si algo falla
     python -m app.tools.respaldo_diario --revisar        # solo revisa variables, herramientas y que la app cargue (no lee la base)
     python -m app.tools.respaldo_diario --probar-aviso   # manda un correo de prueba a RESPALDO_AVISO_A
+    python -m app.tools.respaldo_diario --retencion      # solo el paso de retencion (segun RESPALDO_RETENCION)
 
 Pasos:
-1. app.tools.backup -> .zip temporal (toda la base, con archivos, sin pg_dump). Los archivos que viven en el Storage
-   Bucket (media.storage = "s3") se bajan del bucket y entran al mismo zip, verificados contra el sha256 de su fila:
-   este servicio necesita las variables del bucket (BUCKET, ENDPOINT, ACCESS_KEY_ID, SECRET_ACCESS_KEY, REGION). Si
-   alguno no se pudo bajar o no coincide, el respaldo igual se cifra y se sube, pero la corrida termina en falla y avisa.
-2. Verificacion: restaura ese .zip en una SQLite desechable y compara conteos y hashes (app.tools.restore). Con
-   RESPALDO_VERIFICAR=hashes solo revisa los hashes del zip. Si la verificacion falla el respaldo cifrado IGUAL se sube
-   (puede servir en Postgres) pero el proceso termina en falla y avisa.
+1. app.tools.backup -> .zip temporal (toda la base, sin pg_dump) con la multimedia APARTE: los bytes de cada archivo
+   quedan en una carpeta temporal (uno por contenido, nombre = sha256) y el zip lleva la lista (id -> sha256 -> objeto
+   media/<sha256>.age del bucket de respaldos). Los archivos que viven en el Storage Bucket (media.storage = "s3") se
+   bajan del bucket, verificados contra el sha256 de su fila: este servicio necesita las variables del bucket (BUCKET,
+   ENDPOINT, ACCESS_KEY_ID, SECRET_ACCESS_KEY, REGION). Si alguno no se pudo bajar o no coincide, el respaldo igual se
+   cifra y se sube, pero la corrida termina en falla y avisa.
+2. Verificacion: restaura ese .zip (con la multimedia de la carpeta temporal) en una SQLite desechable y compara conteos
+   y hashes (app.tools.restore). Con RESPALDO_VERIFICAR=hashes solo revisa los hashes del zip y de cada archivo. Si la
+   verificacion falla el respaldo cifrado IGUAL se sube (puede servir en Postgres) pero el proceso termina en falla y avisa.
 3. Cifrado con age para las llaves PUBLICAS de RESPALDO_AGE_RECIPIENTS (custodios): este servicio cifra pero no puede
    descifrar. La llave de la prueba mensual (RESPALDO_AGE_RECIPIENTS_PRUEBA) solo abre la copia de diario/: lo que se
    guarda semanas, meses o anos (semanal/, mensual/, anual/) va en un segundo .age solo para los custodios.
-4. Subida con rclone a RESPALDO_DESTINO/diario/ (y semanal/, mensual/, anual/ segun la fecha de Costa Rica): el .age y
-   un resumen .json SIN datos personales (hashes, tamanos, filas, migracion, commit). El resumen se sube despues del
-   .age: si el resumen existe, el .age esta completo.
+4. Subida con rclone. Primero la multimedia NUEVA: cada archivo que todavia no esta en RESPALDO_DESTINO/media/ se cifra
+   (solo custodios, igual que semanal/ y mensual/) y se sube como media/<sha256>.age; los que ya estan no se vuelven a
+   subir (los archivos nunca cambian: un contenido distinto es otro nombre). Despues el .age del zip a diario/ (y
+   semanal/, mensual/, anual/ segun la fecha de Costa Rica) y un resumen .json SIN datos personales (hashes, tamanos,
+   filas, migracion, commit y los sha256 de la multimedia que el zip nombra). El resumen se sube al final: si el resumen
+   existe, el .age y su multimedia estan completos.
+4b. Retencion (app.services.respaldo_retencion), solo si todo lo anterior salio bien: 14 diarios, 8 semanales, 12
+   mensuales; anual/ nunca; nada de las ultimas 48 h; media/ solo lo que ningun respaldo conservado nombra.
+   RESPALDO_RETENCION = simular (por defecto: solo escribe en el log que borraria) | aplicar | apagada. Un problema aqui
+   queda en el log y en task_run, nunca cambia el codigo de salida.
 5. Latido a RESPALDO_PING_URL (monitor tipo heartbeat: si un dia no llega, el monitor avisa aunque este proceso ni
    arranque). Si algo fallo: latido a <url>/fail y correo a RESPALDO_AVISO_A (por Resend, sin pasar por la base y sin
    cargar la configuracion de la app: si lo que fallo son las variables, el aviso igual sale).
@@ -177,7 +187,9 @@ def respaldar(tmp: Path, nombre: str) -> tuple[Path, dict]:
 
     out = tmp / f"{nombre}.zip"
     try:
-        rc = backup.main(["--salida", str(out), "--sin-pg-dump"])
+        # la multimedia en claro queda en tmp/media (se borra con la carpeta temporal): la verificacion la usa y despues
+        # solo se cifra y sube lo que el bucket de respaldos todavia no tiene
+        rc = backup.main(["--salida", str(out), "--sin-pg-dump", "--media-aparte", str(tmp / MEDIA_LOCAL)])
     except Exception as e:  # noqa: BLE001  (base caida, credencial mala, disco lleno: todo es "no hubo respaldo")
         raise Fallo(RESPALDO, "respaldo", describir(e)) from e
     if rc != 0 or not out.is_file():
@@ -189,10 +201,15 @@ def respaldar(tmp: Path, nombre: str) -> tuple[Path, dict]:
 def verificar(zip_path: Path, tmp: Path, modo: str) -> str:
     from ..services import backup as bk
 
+    media = tmp / MEDIA_LOCAL
     if modo == "hashes":
         try:
             with zipfile.ZipFile(zip_path) as z:
-                bk.verify_zip(z, bk.read_manifest(z))
+                m = bk.read_manifest(z)
+                bk.verify_zip(z, m)
+            externos = {x["sha256"]: x for x in bk.external_refs(m).values()}
+            for x in externos.values():
+                bk.MediaAparte(media).leer(x)
         except (bk.BackupError, zipfile.BadZipFile) as e:
             raise Fallo(VERIFICACION, "verificacion", limpio(e)) from e
         return "hashes"
@@ -200,7 +217,7 @@ def verificar(zip_path: Path, tmp: Path, modo: str) -> str:
 
     destino = tmp / "verificacion.db"
     try:
-        rc = restore.main([str(zip_path), "--target", f"sqlite:///{destino.as_posix()}"])
+        rc = restore.main([str(zip_path), "--target", f"sqlite:///{destino.as_posix()}", *(["--media", str(media)] if media.is_dir() else [])])
     except Exception as e:  # noqa: BLE001
         raise Fallo(VERIFICACION, "verificacion", describir(e)) from e
     finally:
@@ -239,6 +256,115 @@ RCLONE_SUBIDA = ("--no-check-dest", "--s3-no-head", "--retries", "3", "--low-lev
 def subir(local: Path, remoto: str) -> None:
     exe = herramienta("rclone")
     correr([exe, "copyto", str(local), remoto, *RCLONE_SUBIDA], SUBIDA, "subida")
+
+
+# ---------- multimedia aparte ----------
+MEDIA_LOCAL = "media"  # carpeta temporal con la multimedia en claro (nombre = sha256)
+_MEDIA_OBJETO = re.compile(r"^([0-9a-f]{64})\.age$")
+
+
+def media_en_bucket(destino: str) -> set[str] | None:
+    """sha256 de la multimedia que ya esta en <destino>/media/. None si no se pudo listar (p. ej. una credencial que solo
+    escribe, RESPALDO.md 4.1): entonces se sube todo de nuevo (mismo nombre: no ocupa mas espacio, solo tarda)."""
+    exe = herramienta("rclone")
+    try:
+        lista = correr([exe, "lsf", "--files-only", "--include", "*.age", f"{destino}/media/"], SUBIDA, "listar media", timeout=600)
+    except Fallo as f:
+        if "directory not found" in f.detalle.lower():  # remoto local (CI) antes del primer archivo: no hay nada
+            return set()
+        print(f"AVISO: no se pudo listar media/ del bucket de respaldos ({limpio(f.detalle, 200)}): se sube toda la multimedia", file=sys.stderr)
+        return None
+    return {m[1] for n in lista.splitlines() if (m := _MEDIA_OBJETO.match(n.strip()))}
+
+
+def subir_media(tmp: Path, destino: str, recipients: list[str], m: dict, existentes: set[str] | None) -> tuple[int, int]:
+    """Cifra y sube la multimedia que el bucket de respaldos no tiene. Borra cada archivo en claro apenas se cifra y cada
+    cifrado apenas se sube. Devuelve (archivos subidos, bytes en claro)."""
+    from ..services import backup as bk
+
+    local = tmp / MEDIA_LOCAL
+    cifrados = tmp / "media-cifrada"
+    cifrados.mkdir(exist_ok=True)
+    subidos = nbytes = 0
+    for h, info in sorted({x["sha256"]: x for x in bk.external_refs(m).values()}.items()):
+        claro = local / h
+        if existentes is None or h not in existentes:
+            if sha256_archivo(claro) != h:  # el nombre en el bucket ES el contenido: nunca subir otra cosa con ese nombre
+                raise Fallo(SUBIDA, "multimedia", f"el archivo local {h[:16]}... no coincide con su sha256: no se sube nada")
+            enc = cifrar(claro, recipients, cifrados / f"{h}.age")
+            claro.unlink(missing_ok=True)
+            subir(enc, f"{destino}/{bk.media_object(h)}")
+            enc.unlink(missing_ok=True)
+            subidos += 1
+            nbytes += info["size"]
+        claro.unlink(missing_ok=True)
+    shutil.rmtree(local, ignore_errors=True)
+    shutil.rmtree(cifrados, ignore_errors=True)
+    return subidos, nbytes
+
+
+# ---------- retencion ----------
+def retencion(destino: str, valor: str | None, ahora: datetime, extra: set[str] | None = None) -> dict:
+    """Aplica (o simula) la retencion del bucket. Nunca lanza: devuelve un resumen para el log y task_run."""
+    from ..services import respaldo_retencion as rr
+
+    modo, aviso = rr.modo(valor)
+    if aviso:
+        print(f"AVISO: {aviso}", file=sys.stderr)
+    out: dict = {"modo": modo}
+    if modo == "apagada":
+        print("RETENCION apagada (RESPALDO_RETENCION=apagada): no se revisa el bucket")
+        return out
+    try:
+        exe = herramienta("rclone")
+        lista = json.loads(correr([exe, "lsjson", "-R", "--files-only", destino], SUBIDA, "retencion", timeout=600) or "[]")
+        objetos = [rr.Objeto(ruta=str(x.get("Path") or ""), bytes=int(x.get("Size") or 0), modificado=rr.parse_modtime(x.get("ModTime"))) for x in lista]
+
+        def referencias(ruta: str) -> set[str] | None:
+            try:
+                r = json.loads(correr([exe, "cat", f"{destino}/{ruta}"], SUBIDA, "retencion", timeout=120))
+            except (Fallo, ValueError):
+                return None
+            if not isinstance(r, dict) or r.get("formato") != FORMATO:
+                return None
+            refs = r.get("media_objetos") or []
+            if not isinstance(refs, list) or not all(isinstance(x, str) and rr.SHA.match(x) for x in refs):
+                return None
+            return set(refs)
+
+        p = rr.plan(objetos, referencias, ahora.astimezone(UTC), extra)
+    except Exception as e:  # noqa: BLE001
+        print(f"AVISO: retencion: no se pudo revisar el bucket ({describir(e, 200)}); no se borro nada", file=sys.stderr)
+        return {**out, "error": describir(e, 200)}
+    verbo = "borra" if modo == "aplicar" else "borraria"
+    for o in p.borrar[:300]:
+        print(f"RETENCION {modo}: {verbo} {o.ruta} ({o.bytes / 1_048_576:.1f} MB)")
+    if len(p.borrar) > 300:
+        print(f"RETENCION {modo}: ... y {len(p.borrar) - 300} objetos mas")
+    if p.media_bloqueada:
+        print(f"AVISO: retencion: {p.media_bloqueada}", file=sys.stderr)
+    quedan = ", ".join(f"{k} {v}" for k, v in sorted(p.conservados.items())) or "-"
+    print(
+        f"RETENCION {modo}: {verbo} {len(p.borrar)} objetos ({p.bytes / 1_048_576:.1f} MB) · quedan respaldos: {quedan} · "
+        f"media/: {p.media_total} archivos, {p.media_referidos} en uso"
+    )
+    out.update(objetos=len(p.borrar), bytes=p.bytes, conservados=p.conservados, media=p.media_total, media_en_uso=p.media_referidos)
+    if p.media_bloqueada:
+        out["media_bloqueada"] = p.media_bloqueada
+    if modo != "aplicar":
+        return out
+    borrados = 0
+    for o in p.borrar:
+        try:
+            correr([exe, "deletefile", f"{destino}/{o.ruta}"], SUBIDA, "retencion", timeout=120)
+            borrados += 1
+        except Fallo as f:
+            # si no se pudo borrar el resumen de un respaldo, su .zip.age queda (se reintenta manana)
+            print(f"AVISO: retencion: no se pudo borrar {o.ruta} ({limpio(f.detalle, 200)}); se para aqui", file=sys.stderr)
+            out["error"] = f"no se pudo borrar {o.ruta}"
+            break
+    out["borrados"] = borrados
+    return out
 
 
 # ---------- avisos ----------
@@ -320,6 +446,7 @@ def ejecutar(env: Mapping[str, str] | None = None, ahora: datetime | None = None
         herramienta("age")
         herramienta("rclone")  # antes de leer la base: sin herramientas no se genera un zip que no se puede subir
         tmp = Path(tempfile.mkdtemp(prefix="crimson-respaldo-", dir=cfg.tmp))
+        existentes = media_en_bucket(cfg.destino)  # antes de leer la base: que ya tiene el bucket de respaldos
         zip_path, m = respaldar(tmp, nombre)
         problemas = m.get("media_problems") or []
         if problemas:  # el bucket no tiene versionado ni respaldo propio: un archivo que falta aqui no esta en ningun lado
@@ -338,6 +465,11 @@ def ejecutar(env: Mapping[str, str] | None = None, ahora: datetime | None = None
         # con llave de prueba, lo que se guarda mas que los 14 dias de diario/ va en otro .age solo para los custodios
         largo = cifrar(zip_path, cfg.recipients, tmp / f"{nombre}.custodios.zip.age") if cfg.prueba and len(dias) > 1 else age_path
         zip_path.unlink()  # el zip en claro sale del disco apenas existen los cifrados
+        from ..services import backup as bk
+
+        media_objetos = sorted({x["sha256"] for x in bk.external_refs(m).values()})
+        # la multimedia nueva va ANTES que el zip y su resumen: un resumen en el bucket = respaldo completo
+        media_nuevos, media_bytes = subir_media(tmp, cfg.destino, cfg.recipients, m, existentes)
         tot = m["totals"]
         resumen = {
             "formato": FORMATO,
@@ -354,7 +486,12 @@ def ejecutar(env: Mapping[str, str] | None = None, ahora: datetime | None = None
             "age_bytes": age_path.stat().st_size,
             "tablas": tot["tables"],
             "filas": tot["rows"],
-            "archivos": tot["blobs"],
+            "archivos": tot["blobs"] + tot.get("external_blobs", 0),
+            "archivos_aparte": tot.get("external_blobs", 0),
+            "media_objetos": media_objetos,  # sha256 de media/<sha256>.age que este respaldo necesita (para la retencion)
+            "media_nuevos": media_nuevos,
+            "media_bytes_subidos": media_bytes,
+            "media_listado": existentes is not None,
             "archivos_del_bucket": m.get("media_from_bucket", 0),
             "archivos_con_problema": len(m.get("media_problems") or []),
             "verificacion": verificacion,
@@ -391,9 +528,11 @@ def ejecutar(env: Mapping[str, str] | None = None, ahora: datetime | None = None
         return fallos[0].codigo
     if resumen is None:  # no deberia pasar: sin fallos siempre hay resumen
         return RESPALDO
+    resumen["retencion"] = retencion(cfg.destino, env.get("RESPALDO_RETENCION"), datetime.now(UTC), set(resumen["media_objetos"]))
     print(
         f"OK respaldo diario {resumen['archivo']} sha256={resumen['zip_sha256']} filas={resumen['filas']} "
-        f"archivos={resumen['archivos']} verificacion={resumen['verificacion']} carpetas={','.join(carpetas(dia))}"
+        f"archivos={resumen['archivos']} media_nuevos={resumen['media_nuevos']} ({resumen['media_bytes_subidos'] / 1_048_576:.1f} MB) "
+        f"cifrado={resumen['age_bytes'] / 1_048_576:.1f}MB verificacion={resumen['verificacion']} carpetas={','.join(carpetas(dia))}"
     )
     latido(ping, ok=True)
     registrar_corrida(env, nombre, inicio, ok=True, resumen=resumen, fallos=[])
@@ -422,7 +561,8 @@ def registrar_corrida(env: Mapping[str, str], nombre: str, inicio: datetime, *, 
         from ..services import respaldo_estado
 
         if resumen is not None:
-            resumen = {**resumen, "carpetas": carpetas(date.fromisoformat(resumen["fecha_cr"]))}
+            resumen = {k: v for k, v in resumen.items() if k != "media_objetos"}  # 277+ hashes: en task_run solo el conteo
+            resumen["carpetas"] = carpetas(date.fromisoformat(resumen["fecha_cr"]))
         elif fallos:
             resumen = {"paso": fallos[0].paso, "codigo": fallos[0].codigo}
         error = "; ".join(f"{f.paso}: {f.detalle}" for f in fallos) or None
@@ -470,6 +610,10 @@ def revisar(env: Mapping[str, str]) -> int:
     prueba = f"{len(cfg.prueba)} de prueba (solo diario/)" if cfg.prueba else "sin llave de prueba"
     print(f"OK configuracion: destino {cfg.destino}, {len(cfg.recipients)} llaves publicas de custodios, {prueba}, verificacion {cfg.verificar}")
     print(f"   correo de falla: {avisos} · latido: {'si' if env.get('RESPALDO_PING_URL') else 'NO (sin RESPALDO_PING_URL)'}")
+    from ..services import respaldo_retencion as rr
+
+    modo, aviso = rr.modo(env.get("RESPALDO_RETENCION"))
+    print(f"   retencion: {modo}{' (' + aviso + ')' if aviso else ''}")
     from ..services import media_store
 
     bucket = "si" if media_store.configured() else "NO (sin BUCKET/ENDPOINT/ACCESS_KEY_ID/SECRET_ACCESS_KEY: obligatorio si hay archivos en el bucket)"
@@ -481,9 +625,18 @@ def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(prog="python -m app.tools.respaldo_diario", description="Respaldo diario cifrado fuera de Railway (servicio cron)")
     ap.add_argument("--revisar", action="store_true", help="solo revisa variables y herramientas")
     ap.add_argument("--probar-aviso", action="store_true", help="manda un correo de prueba a RESPALDO_AVISO_A")
+    ap.add_argument("--retencion", action="store_true", help="solo la retencion del bucket (RESPALDO_RETENCION: simular | aplicar)")
     a = ap.parse_args(argv)
     if a.revisar:
         return revisar(os.environ)
+    if a.retencion:
+        try:
+            cfg = leer_config(os.environ)
+        except Fallo as f:
+            print(f"FALLO {f.paso}: {f.detalle}", file=sys.stderr)
+            return f.codigo
+        r = retencion(cfg.destino, os.environ.get("RESPALDO_RETENCION"), datetime.now(UTC))
+        return SUBIDA if r.get("error") else OK
     if a.probar_aviso:  # sin latido de falla: dejaria el monitor en rojo hasta el respaldo del dia siguiente
         enviado = enviar_aviso(
             os.environ,

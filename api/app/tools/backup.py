@@ -6,6 +6,11 @@
     uv run python -m app.tools.backup --sin-archivos               # sin los binarios de multimedia (mas liviano)
     uv run python -m app.tools.backup --redactar                   # sin contrasenas ni secretos (para entregar a terceros)
     uv run python -m app.tools.backup --database-url postgresql://...  # otra base que la de DATABASE_URL
+    uv run python -m app.tools.backup --media-aparte /tmp/media    # multimedia fuera del zip (respaldo diario, formato 2)
+
+--media-aparte: los bytes de media.data van a esa carpeta (un archivo por contenido, nombre = sha256) y el zip solo los
+referencia (manifest "external_blobs"). Lo usa el respaldo diario, que los sube cifrados UNA vez a media/ del bucket de
+respaldos. Restaurar ese zip pide los archivos: app.tools.restore --media <carpeta> (ver infra/RESPALDO.md seccion 5).
 
 Si la base es Postgres y `pg_dump` esta en el PATH, ademas deja al lado un volcado nativo (.pgdump, formato
 custom) salvo que se pida --sin-pg-dump. El .zip es el que sirve para cualquier motor; el .pgdump es el plan B.
@@ -70,7 +75,11 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--sin-archivos", action="store_true", help="no incluir los binarios de multimedia")
     ap.add_argument("--redactar", action="store_true", help="quitar contrasenas, 2FA y secretos cifrados")
     ap.add_argument("--sin-pg-dump", action="store_true", help="no generar el volcado nativo de Postgres")
+    ap.add_argument("--media-aparte", metavar="CARPETA", help="multimedia fuera del zip: un archivo por contenido en CARPETA (respaldo diario)")
     a = ap.parse_args(argv)
+    if a.media_aparte and a.sin_archivos:
+        print("--media-aparte y --sin-archivos no van juntos", file=sys.stderr)
+        return 2
 
     if a.database_url:
         url = normalize_url(a.database_url)
@@ -96,11 +105,21 @@ def main(argv: list[str] | None = None) -> int:
         out = Path(a.salida) if a.salida else Path("respaldos")
         if out.suffix.lower() != ".zip":
             out = out / name
-        m = bk.write_to_path(conn, Base.metadata, out, tenant=tenant, redact=a.redactar, include_blobs=not a.sin_archivos)
+        m = bk.write_to_path(
+            conn,
+            Base.metadata,
+            out,
+            tenant=tenant,
+            redact=a.redactar,
+            include_blobs=not a.sin_archivos,
+            media_dir=Path(a.media_aparte) if a.media_aparte else None,
+        )
         dialect = conn.dialect.name
     engine.dispose()  # sin conexiones abiertas: el cron de respaldo diario tiene que terminar limpio
     tot = m["totals"]
     print(f"Respaldo: {tot['tables']} tablas, {tot['rows']} filas, {tot['blobs']} archivos ({tot['blob_bytes'] / 1_048_576:.1f} MB)")
+    if tot.get("external_blobs"):
+        print(f"Multimedia aparte: {tot['external_blobs']} filas, {tot['external_objects']} archivos distintos ({tot['external_bytes'] / 1_048_576:.1f} MB) en {a.media_aparte}")
     if m.get("media_from_bucket") or m.get("media_problems"):
         print(f"Archivos bajados del bucket: {m.get('media_from_bucket', 0)} · con problema: {len(m.get('media_problems') or [])}")
     for x in (m.get("media_problems") or [])[:20]:

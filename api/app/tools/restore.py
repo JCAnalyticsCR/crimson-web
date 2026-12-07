@@ -2,6 +2,14 @@
 
     uv run python -m app.tools.restore respaldos/crimson-respaldo-todo-20261012-031500.zip --target sqlite:///./prueba.db
     uv run python -m app.tools.restore respaldo.zip --target postgresql://usuario:clave@host:5432/crimson_prueba
+    uv run python -m app.tools.restore respaldo.zip --target ... --media ./media   # respaldo con la multimedia aparte
+    uv run python -m app.tools.restore respaldo.zip --target ... --sin-media       # sin los archivos (prueba mensual)
+
+Multimedia aparte (formato 2, el respaldo diario desde 12/2026): el zip trae la base y la lista de archivos (id,
+sha256, objeto media/<sha256>.age del bucket de respaldos), no los bytes. --media CARPETA = los archivos ya descifrados,
+con nombre <sha256> (los deja ahi `python -m app.tools.media_respaldo`); cada uno se compara con su sha256. Si falta
+alguno, sale con codigo 8 sin tocar la base. --sin-media restaura las filas sin bytes y verifica con el sha256
+declarado (la prueba mensual: la llave de prueba no abre la multimedia). Un zip con la multimedia adentro no pide nada.
 
 Reglas:
 - Se niega si la base destino tiene datos (cualquier fila en cualquier tabla del sistema). Nunca mezcla.
@@ -79,6 +87,8 @@ def main(argv: list[str] | None = None) -> int:
         action="store_true",
         help="si falla, mostrar el error completo de la base (puede traer datos de las filas: solo en una maquina de confianza)",
     )
+    ap.add_argument("--media", metavar="CARPETA", help="archivos de multimedia descifrados (<sha256>) de un respaldo con la multimedia aparte")
+    ap.add_argument("--sin-media", action="store_true", help="restaurar sin la multimedia aparte (filas sin bytes; verifica con el sha256 declarado)")
     a = ap.parse_args(argv)
 
     src = Path(a.zip)
@@ -100,10 +110,36 @@ def main(argv: list[str] | None = None) -> int:
         print("AVISO: respaldo SIN secretos: los usuarios deberan restablecer contrasena y 2FA; las pasarelas, sus llaves.")
     if not m.get("blobs_included", True):
         print("AVISO: respaldo sin archivos de multimedia: las imagenes y PDF quedaran vacios.")
+    media = None
+    ext = bk.external_refs(m)
+    if ext:
+        if a.sin_media:
+            media = bk.MediaAparte(omitir=True)
+            print(f"AVISO: --sin-media: {len(ext)} filas de multimedia quedan SIN bytes (se verifican con el sha256 declarado).")
+        elif a.media:
+            media = bk.MediaAparte(Path(a.media))
+            faltan = media.faltantes(m)
+            if faltan:
+                print(
+                    f"ERROR: faltan {len(faltan)} archivos de multimedia en {a.media} (p. ej. {faltan[0][:16]}...). "
+                    "Bajelos con python -m app.tools.media_respaldo (infra/RESPALDO.md seccion 5).",
+                    file=sys.stderr,
+                )
+                z.close()
+                return 8
+            print(f"Multimedia aparte: {len({x['sha256'] for x in ext.values()})} archivos desde {a.media}")
+        else:
+            print(
+                f"ERROR: este respaldo guarda {len(ext)} archivos de multimedia aparte. Bajelos con python -m app.tools.media_respaldo "
+                "y use --media <carpeta> (o --sin-media para restaurar sin ellos). Ver infra/RESPALDO.md seccion 5.",
+                file=sys.stderr,
+            )
+            z.close()
+            return 8
 
     engine = make_engine(normalize_url(a.target))
     try:
-        return _restaurar(engine, z, m, a.permitir_version_distinta)
+        return _restaurar(engine, z, m, a.permitir_version_distinta, media)
     except Exception as e:  # noqa: BLE001  (un valor que no se pudo leer, la base que se cayo a media restauracion...)
         if a.detalle_error:
             print(f"ERROR al restaurar (no quedo ningun dato a medias): {type(e).__name__}: {e}", file=sys.stderr)
@@ -119,7 +155,7 @@ def main(argv: list[str] | None = None) -> int:
         z.close()
 
 
-def _restaurar(engine, z: zipfile.ZipFile, m: dict, permitir: bool) -> int:
+def _restaurar(engine, z: zipfile.ZipFile, m: dict, permitir: bool, media: bk.MediaAparte | None = None) -> int:
     md = Base.metadata
     revs = m.get("alembic_revisions") or []
     heads = code_heads()
@@ -161,11 +197,11 @@ def _restaurar(engine, z: zipfile.ZipFile, m: dict, permitir: bool) -> int:
             conn.commit()
         try:
             with conn.begin():
-                bk.restore(conn, md, z, m)
+                bk.restore(conn, md, z, m, media=media)
         except bk.BackupError as e:  # nombra tablas y columnas, nunca valores
             print(f"ERROR al restaurar (no quedo nada a medias): {e}", file=sys.stderr)
             return 6
-        problems = bk.verify_restored(conn, md, m)
+        problems = bk.verify_restored(conn, md, m, media_omitida=bool(media and media.omitir))
     if problems:
         print("VERIFICACION FALLIDA:", file=sys.stderr)
         for p in problems:

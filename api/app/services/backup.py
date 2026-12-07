@@ -12,6 +12,14 @@ Railway no tiene versionado ni respaldo propio) y se restaura igual que antes: l
 storage "s3" (si el bucket existe se lee de alli; si no, de la base). Lo que no se pudo bajar o no coincide queda en
 manifest["media_problems"] (id y motivo, sin nombres) y el respaldo diario avisa.
 
+Multimedia APARTE (formato 2, el del respaldo diario desde 12/2026): con media_dir, los bytes de media.data NO entran al
+zip: se escriben una vez por contenido en media_dir/<sha256> y el manifest los lista en "external_blobs" (ruta del blob ->
+id, sha256, tamano y el objeto del bucket de respaldos "media/<sha256>.age"). El documento de la tabla media queda
+IDENTICO al del formato 1 (misma ruta, sha256 y tamano por fila), asi que el hash de la tabla y la verificacion despues
+de restaurar no cambian. Para restaurar hay que darle a restore() los archivos (MediaAparte: una carpeta con
+<sha256> descifrados) o pedir que se omitan (las filas quedan sin bytes y la verificacion usa el sha256 declarado).
+Un zip del formato 1 (con la multimedia adentro) se restaura igual que siempre.
+
 No depende de pg_dump: funciona igual sobre SQLite y Postgres, y se puede restaurar de uno a otro. Los valores se
 serializan de forma canonica (fechas en UTC sin zona, decimales sin ceros de mas, JSON con llaves ordenadas) para
 que el hash de una tabla sea el mismo antes y despues de restaurar, sin importar el motor.
@@ -37,7 +45,7 @@ from sqlalchemy.engine import Connection
 from sqlalchemy.sql.ddl import sort_tables_and_constraints
 
 FORMAT = "crimson-backup"
-FORMAT_VERSION = 1
+FORMAT_VERSION = 2  # 2: la multimedia puede ir aparte (external_blobs); 1: todo dentro del zip
 # sesiones y enlaces de contrasena: credenciales efimeras, no se respaldan nunca (tras restaurar todos vuelven a
 # iniciar sesion y los enlaces de restablecer pendientes se piden de nuevo)
 SKIP_TABLES = {"refresh_token", "password_reset", "alembic_version"}
@@ -321,8 +329,36 @@ def _bucket_blob(r: dict) -> tuple[bytes | None, str | None]:
     return raw, None
 
 
-def write_backup(conn: Connection, metadata: sa.MetaData, dest, *, tenant=None, redact: bool = False, include_blobs: bool = True, dialect: str | None = None) -> dict:
-    """Escribe el zip en dest (ruta o archivo binario abierto). Devuelve el manifest."""
+MEDIA_PREFIX = "media/"  # carpeta de los archivos de multimedia en el bucket de respaldos (uno por contenido, cifrado)
+
+
+def media_object(sha256: str) -> str:
+    """Nombre del objeto de un archivo de multimedia en el bucket de respaldos: por contenido, nunca por id ni nombre."""
+    return f"{MEDIA_PREFIX}{sha256}.age"
+
+
+def external_refs(m: dict) -> dict[str, dict]:
+    """Blobs que el zip NO trae (formato 2): ruta -> {id, sha256, size, objeto}. Vacio en el formato 1."""
+    return m.get("external_blobs") or {}
+
+
+def write_backup(
+    conn: Connection,
+    metadata: sa.MetaData,
+    dest,
+    *,
+    tenant=None,
+    redact: bool = False,
+    include_blobs: bool = True,
+    dialect: str | None = None,
+    media_dir: Path | None = None,
+) -> dict:
+    """Escribe el zip en dest (ruta o archivo binario abierto). Devuelve el manifest. Con media_dir, los bytes de
+    media.data van a media_dir/<sha256> (uno por contenido) y no al zip (ver el docstring del modulo)."""
+    if media_dir is not None:
+        media_dir.mkdir(parents=True, exist_ok=True)
+    external: dict[str, dict] = {}
+    ext_bytes = 0
     tid = tenant.id if tenant is not None else None
     if "tenant" not in metadata.tables:
         raise BackupError("Metadata vacia: falta importar app.models")
@@ -361,11 +397,20 @@ def write_backup(conn: Connection, metadata: sa.MetaData, dest, *, tenant=None, 
                             continue
                         raw = bytes(raw)
                         path = f"blobs/{t.name}/{key}_{c}"
-                        z.writestr(path, raw)
-                        files[path] = sha(raw)
-                        blobs[(key, c)] = (files[path], len(raw))
-                        blob_count += 1
-                        blob_bytes += len(raw)
+                        h = sha(raw)
+                        if media_dir is not None and t.name == "media" and c == "data":
+                            # aparte: un archivo por contenido (dos filas con los mismos bytes = un solo objeto)
+                            local = media_dir / h
+                            if not local.exists():
+                                local.write_bytes(raw)
+                            external[path] = {"id": r.get("id"), "sha256": h, "size": len(raw), "objeto": media_object(h)}
+                            ext_bytes += len(raw)
+                        else:
+                            z.writestr(path, raw)
+                            files[path] = h
+                            blob_count += 1
+                            blob_bytes += len(raw)
+                        blobs[(key, c)] = (h, len(raw))
             doc, _ = serialize_table(t, rows, columns, blobs, redact)
             path = f"data/{t.name}.json"
             z.writestr(path, doc)
@@ -384,7 +429,7 @@ def write_backup(conn: Connection, metadata: sa.MetaData, dest, *, tenant=None, 
         files["media_index.csv"] = sha(idx)
         manifest = {
             "format": FORMAT,
-            "format_version": FORMAT_VERSION,
+            "format_version": 2 if external else 1,  # un zip sin multimedia aparte lo sigue leyendo el codigo viejo
             "created_at": datetime.now(UTC).replace(microsecond=0).isoformat().replace("+00:00", "Z"),
             "alembic_revisions": alembic_revisions(conn),
             "source_dialect": dialect or conn.dialect.name,
@@ -395,7 +440,16 @@ def write_backup(conn: Connection, metadata: sa.MetaData, dest, *, tenant=None, 
             "blobs_included": include_blobs,
             "skipped_tables": sorted(SKIP_TABLES - {"alembic_version"}),
             "tables": manifest_tables,
-            "totals": {"tables": len(manifest_tables), "rows": sum(v["rows"] for v in manifest_tables.values()), "blobs": blob_count, "blob_bytes": blob_bytes},
+            "totals": {
+                "tables": len(manifest_tables),
+                "rows": sum(v["rows"] for v in manifest_tables.values()),
+                "blobs": blob_count,
+                "blob_bytes": blob_bytes,
+                "external_blobs": len(external),
+                "external_bytes": ext_bytes,
+                "external_objects": len({x["sha256"] for x in external.values()}),
+            },
+            "external_blobs": external,
             "media_from_bucket": from_bucket,
             "media_problems": media_problems,
             "files": files,
@@ -436,6 +490,37 @@ def verify_zip(z: zipfile.ZipFile, m: dict) -> None:
 
 
 # ---------- restauracion ----------
+class MediaAparte:
+    """De donde salen, al restaurar, los bytes de la multimedia que el zip no trae (formato 2).
+
+    carpeta: archivos ya DESCIFRADOS con nombre <sha256> (los baja y descifra app.tools.media_respaldo, o los deja el
+    respaldo diario en su carpeta temporal para la verificacion). Cada uno se compara con el sha256 y el tamano de su fila.
+    omitir: las filas se restauran sin bytes (prueba mensual en GitHub: la llave de prueba no abre la multimedia).
+    """
+
+    def __init__(self, carpeta: Path | None = None, omitir: bool = False):
+        if carpeta is None and not omitir:
+            raise ValueError("MediaAparte necesita una carpeta o omitir=True")
+        self.carpeta, self.omitir = (Path(carpeta) if carpeta is not None else None), omitir
+
+    def faltantes(self, m: dict) -> list[str]:
+        """sha256 que el respaldo necesita y la carpeta no tiene (vacio si se omiten)."""
+        if self.omitir:
+            return []
+        return sorted({x["sha256"] for x in external_refs(m).values() if not (self.carpeta / x["sha256"]).is_file()})
+
+    def leer(self, info: dict) -> bytes | None:
+        if self.omitir:
+            return None
+        try:
+            raw = (self.carpeta / info["sha256"]).read_bytes()
+        except OSError as e:
+            raise BackupError(f"Falta el archivo de multimedia {info['sha256'][:16]}... (media.id {info.get('id')})") from e
+        if len(raw) != info["size"] or sha(raw) != info["sha256"]:
+            raise BackupError(f"El archivo de multimedia {info['sha256'][:16]}... no coincide con el respaldo (danado o alterado)")
+        return raw
+
+
 def target_counts(conn: Connection, metadata: sa.MetaData) -> dict[str, int]:
     insp = sa.inspect(conn)
     out = {}
@@ -445,8 +530,15 @@ def target_counts(conn: Connection, metadata: sa.MetaData) -> dict[str, int]:
     return out
 
 
-def restore(conn: Connection, metadata: sa.MetaData, z: zipfile.ZipFile, m: dict, log=print) -> dict[str, int]:
-    """Inserta todo en una base vacia (la transaccion la maneja quien llama). Devuelve filas por tabla."""
+def restore(conn: Connection, metadata: sa.MetaData, z: zipfile.ZipFile, m: dict, log=print, media: MediaAparte | None = None) -> dict[str, int]:
+    """Inserta todo en una base vacia (la transaccion la maneja quien llama). Devuelve filas por tabla.
+    media: de donde salen los archivos que el zip no trae (formato 2); obligatorio si el respaldo los tiene aparte."""
+    ext = external_refs(m)
+    if ext and media is None:
+        raise BackupError(
+            f"Este respaldo guarda {len(ext)} archivos de multimedia aparte (media/ del bucket de respaldos): bajelos con "
+            "app.tools.media_respaldo y restaure con --media <carpeta> (o --sin-media para restaurar sin ellos)"
+        )
     tables, deferred = ordered_tables(metadata)
     known = {t.name for t in tables}
     extra = sorted(set(m["tables"]) - known)
@@ -470,11 +562,14 @@ def restore(conn: Connection, metadata: sa.MetaData, z: zipfile.ZipFile, m: dict
         upd_cols = [c.name for c in t.columns if c.onupdate is not None and c.name in cols]
         pkc = [c.name for c in _pk(t)]
         batch = []
+        batch_bytes = 0
         for vals in doc["rows"]:
             rec = {}
             for c, v in zip(cols, vals, strict=True):
                 if isinstance(v, dict) and "$blob" in v:
-                    rec[c] = z.read(v["$blob"]) if v["$blob"] else b""
+                    p = v["$blob"]
+                    rec[c] = (media.leer(ext[p]) if p in ext else z.read(p)) if p else b""
+                    batch_bytes += len(rec[c] or b"")
                 else:
                     rec[c] = decode(v, t.c[c])
             if dcols:
@@ -485,9 +580,9 @@ def restore(conn: Connection, metadata: sa.MetaData, z: zipfile.ZipFile, m: dict
                     # las columnas con onupdate (updated_at) se reescriben con su valor original en el UPDATE
                     later.append((t, {c: rec[c] for c in pkc}, {**pend, **{c: rec[c] for c in upd_cols}}))
             batch.append(rec)
-            if len(batch) >= 500:
+            if len(batch) >= 500 or batch_bytes >= 64 * 1024 * 1024:  # tope de memoria con archivos grandes
                 conn.execute(t.insert(), batch)
-                batch = []
+                batch, batch_bytes = [], 0
         if batch:
             conn.execute(t.insert(), batch)
         counts[t.name] = len(doc["rows"])
@@ -504,8 +599,11 @@ def restore(conn: Connection, metadata: sa.MetaData, z: zipfile.ZipFile, m: dict
     return counts
 
 
-def verify_restored(conn: Connection, metadata: sa.MetaData, m: dict) -> list[str]:
-    """Re-serializa el destino y compara conteos y hash de cada tabla con el manifest. Lista de problemas."""
+def verify_restored(conn: Connection, metadata: sa.MetaData, m: dict, media_omitida: bool = False) -> list[str]:
+    """Re-serializa el destino y compara conteos y hash de cada tabla con el manifest. Lista de problemas.
+    media_omitida: la multimedia aparte se restauro sin bytes (MediaAparte(omitir=True)); para esas filas vale el
+    sha256 y el tamano declarados en el manifest (el resto de cada fila se compara igual)."""
+    ext = external_refs(m) if media_omitida else {}
     problems = []
     for name, info in sorted(m["tables"].items()):
         t = metadata.tables[name]
@@ -523,7 +621,11 @@ def verify_restored(conn: Connection, metadata: sa.MetaData, m: dict) -> list[st
                 rec = conn.execute(sa.select(*(t.c[c] for c in bcols)).where(sa.and_(*(t.c[c] == r[c] for c in pkc)))).one()
                 for c in bcols:
                     raw = rec._mapping[c]
-                    blobs[(key, c)] = (sha(bytes(raw)), len(bytes(raw))) if raw is not None else (None, 0)
+                    declared = ext.get(f"blobs/{t.name}/{key}_{c}") if raw is None else None
+                    if declared:
+                        blobs[(key, c)] = (declared["sha256"], declared["size"])
+                    else:
+                        blobs[(key, c)] = (sha(bytes(raw)), len(bytes(raw))) if raw is not None else (None, 0)
         cols = info.get("columns") or [c.name for c in t.columns]
         got, _ = serialize_table(t, rows, cols, blobs, redact=False)
         if sha(got) != info["sha256"]:

@@ -13,7 +13,7 @@ respaldo sirve. Un respaldo que nunca se restauró no es un respaldo: es una esp
 | Qué | Dónde vive hoy | Cómo se respalda |
 |---|---|---|
 | Base de datos (todas las tablas) | Postgres de Railway | `python -m app.tools.backup` (zip portable) y opcionalmente `pg_dump` |
-| Archivos (fotos, PDF, logos, comprobantes) | Postgres (`media.data`, `storage = db`) o el Storage Bucket de Railway (`storage = s3`) | Van dentro del mismo zip (`blobs/media/...`); los del bucket los baja el respaldo (sección 8) |
+| Archivos (fotos, PDF, logos, comprobantes) | Postgres (`media.data`, `storage = db`) o el Storage Bucket de Railway (`storage = s3`) | Respaldo diario: **aparte**, una sola vez por contenido y cifrados, en `media/<sha256>.age` del bucket de respaldos; el zip lleva la lista (sección 2.1). Respaldo manual: dentro del zip (`blobs/media/...`) |
 | Variables de entorno (`JWT_SECRET`, `DATABASE_URL`, llaves de correo, BCCR, ONVO) | Railway → Variables | A mano, en el gestor de contraseñas de la empresa. **Nunca** junto al respaldo |
 | Código | GitHub | Ya está versionado; el respaldo anota la migración de Alembic para saber con qué versión restaurar |
 
@@ -43,6 +43,24 @@ media_index.csv        lista legible de archivos: id, empresa, nombre, tipo, tam
 - Contiene **datos personales** (clientes, colaboradores, planillas) y, en el respaldo completo, los hashes
   de contraseñas. Se trata como información confidencial: cifrado en reposo y acceso restringido.
 
+### 2.1 Multimedia aparte (formato 2, el del respaldo diario desde 12/2026)
+
+Los archivos nunca cambian (un contenido distinto es otro archivo) y eran casi todo el peso del zip (≈ 383 MB de 277
+archivos que se volvían a subir cada noche: el bucket llegó a 11,5 GB). Desde 12/2026 el respaldo diario
+(`--media-aparte`):
+
+- sube cada archivo **una sola vez**, cifrado con `age` para los **custodios** (nunca en claro, nunca para la llave de
+  prueba), como `media/<sha256>.age` en el mismo bucket de respaldos. El nombre es el contenido: dos filas con los mismos
+  bytes son un solo objeto, y un objeto nunca se reemplaza por otra cosa;
+- deja en el zip la base y el manifiesto `external_blobs` en `manifest.json`: por cada fila de `media`, su id, sha256,
+  tamaño y objeto (`media/<sha256>.age`). La tabla `media` del zip es idéntica a la del formato 1 (mismos hashes);
+- cada noche lista `media/` y solo cifra y sube lo nuevo. Si no puede listar (credencial que solo escribe), sube todo
+  otra vez con el mismo nombre (no ocupa más espacio, solo tarda) y lo dice en el log;
+- el resumen `.json` lleva `media_objetos` (los sha256 que ese respaldo necesita, sin ids ni nombres): con eso la
+  retención sabe qué archivos siguen en uso.
+
+Un zip del formato 1 (con la multimedia adentro: los respaldos anteriores y los manuales) se restaura igual que siempre.
+
 ## 3. Respaldo manual
 
 Desde `api/` (con `DATABASE_URL` apuntando a la base que se quiere respaldar):
@@ -71,17 +89,22 @@ La contraseña de la base se le pasa a `pg_dump` por variable de entorno, nunca 
 Todos los días a las **03:15 hora de Costa Rica** Railway arranca el servicio `respaldo` (imagen
 `infra/respaldo/Dockerfile`), que corre `python -m app.tools.respaldo_diario` y se apaga:
 
-1. `app.tools.backup` de toda la base (con archivos) a un zip temporal.
-2. **Verificación:** restaura ese zip en una SQLite desechable y compara conteos y hashes de cada tabla
-   (`app.tools.restore`). Si falla, el cifrado igual se sube (puede servir en Postgres), pero cuenta como falla y avisa.
+1. `app.tools.backup` de toda la base a un zip temporal, con la multimedia **aparte** (2.1): sus bytes quedan en una
+   carpeta temporal, un archivo por contenido.
+2. **Verificación:** restaura ese zip, **con la multimedia** de la carpeta temporal, en una SQLite desechable y compara
+   conteos y hashes de cada tabla (`app.tools.restore --media`). Si falla, el cifrado igual se sube (puede servir en
+   Postgres), pero cuenta como falla y avisa.
 3. **Cifrado** con `age` para las llaves **públicas** de los custodios: el servicio cifra pero no puede descifrar.
    Antes de subir comprueba que lo que va a subir es un archivo de `age`: **nunca sube nada en claro**. La llave de la
    prueba mensual (4.2 y 4.4) solo abre la copia de `diario/`: los días que también van a `semanal/`, `mensual/` o
    `anual/`, esas carpetas reciben un segundo `.age` cifrado **solo** para los custodios (mismo zip, mismo nombre, su
    propio resumen con su hash).
-4. **Subida** con `rclone` a `diario/` (y a `semanal/` los domingos, `mensual/` el día 1 y `anual/` el 1 de enero),
-   junto a un resumen `.json` **sin datos personales** (hashes, tamaños, filas, migración y commit). El resumen se sube
-   después del `.age`: si el resumen existe, el cifrado está completo.
+4. **Subida** con `rclone`: primero la multimedia **nueva** a `media/` (2.1); después el `.age` a `diario/` (y a
+   `semanal/` los domingos, `mensual/` el día 1 y `anual/` el 1 de enero), junto a un resumen `.json` **sin datos
+   personales** (hashes, tamaños, filas, migración, commit y los sha256 de la multimedia). El resumen se sube al final:
+   si el resumen existe, el cifrado y su multimedia están completos.
+4b. **Retención** (sección "Retención"), solo si todo lo anterior salió bien. Por defecto **simula** (solo escribe en el
+   log qué borraría). Un problema aquí queda en el log y en `task_run`, nunca cambia el código de salida.
 5. **Avisos:** latido al monitor si todo salió bien; si algo falló, latido de falla y correo (sección 4.5).
 6. **Registro:** la corrida queda en `task_run` (tarea `respaldo.diario`: inicio, fin, ok, hash, tamaño, filas,
    verificación o el error, sin datos personales). Va después de los avisos y nunca tumba el respaldo: si la base no
@@ -90,7 +113,8 @@ Todos los días a las **03:15 hora de Costa Rica** Railway arranca el servicio `
    bucket (4.5).
 
 Los temporales (tienen datos personales) se borran siempre. El log termina con
-`OK respaldo diario crimson-AAAAMMDD-HHMMSS.zip.age sha256=… filas=… verificacion=restaurado` o con
+`OK respaldo diario crimson-AAAAMMDD-HHMMSS.zip.age sha256=… filas=… archivos=… media_nuevos=N (X MB) cifrado=… MB
+verificacion=restaurado carpetas=…` (antes, las líneas `RETENCION simular: …`) o con
 `FALLO <paso>: …` y un código distinto de 0: 1 configuración · 2 respaldo · 3 verificación · 4 cifrado · 5 subida.
 Los nombres de archivo llevan la fecha y hora **UTC**.
 
@@ -107,6 +131,10 @@ Un respaldo en el mismo proveedor que la base no protege de un problema con la c
 - **Credencial de escritura** para el servicio `respaldo`: solo subir objetos (sin listar, leer ni borrar) cuando el
   proveedor lo permite (B2: capacidad `writeFiles`; AWS: política con `s3:PutObject` y `s3:AbortMultipartUpload`).
   Si el proveedor no tiene credenciales de solo escritura, el bloqueo de objetos es lo que impide borrar.
+  **Hoy (12/2026)** el destino es un Storage Bucket de Railway (`crimson-respaldos`), cuya credencial lista, lee y
+  borra: así funcionan la multimedia incremental (lista `media/`) y la retención (lista, lee los resúmenes y borra). Con
+  una credencial que solo escribe, la multimedia se sube completa cada noche (mismo nombre: sin crecer) y la retención
+  avisa que no puede listar y no borra nada: el ciclo de vida queda en manos del proveedor.
   Con esa credencial rclone **no puede** leer lo que sube: el respaldo sube con `--no-check-dest` (no mira si el
   destino existe) y `--s3-no-head` (no hace el `HEAD` de verificación después del `PUT`, que daría 403 y dejaría la
   subida por fallida; la integridad la confirma el MD5 que devuelve el `PUT`). No quitar esos dos flags del código.
@@ -141,7 +169,11 @@ Un respaldo en el mismo proveedor que la base no protege de un problema con la c
   - Si se sospecha que se filtró: rotarla ya (mismos pasos) junto con la credencial de lectura del bucket, y tratarlo
     como incidente (4.4, "Qué expone").
 - Si un custodio deja de serlo: se quita su pública y se agrega la del reemplazo. Los respaldos anteriores siguen
-  cifrados también para él hasta que vencen por retención.
+  cifrados también para él hasta que vencen por retención. **Ojo con la multimedia** (`media/`): cada archivo se cifra
+  una sola vez, con los custodios de ese día, y no vence mientras algún respaldo lo use. Si sale un custodio, para que
+  su llave deje de abrirla: borrar `media/` completo (la noche siguiente se vuelve a subir todo, cifrado para los
+  custodios nuevos) **después** de que corra un respaldo con las llaves nuevas, sabiendo que los respaldos anteriores
+  quedan sin su multimedia (se restauran con `--sin-media`).
 
 ### 4.3 Crear el servicio en Railway (una vez)
 
@@ -187,6 +219,7 @@ Un respaldo en el mismo proveedor que la base no protege de un problema con la c
    | `RESPALDO_AVISO_A` | correos que reciben la falla, separados por coma |
    | `RESEND_API_KEY`, `MAIL_FROM` | las variables compartidas del correo (las mismas del api y el worker) |
    | `RESPALDO_VERIFICAR` | vacía (= `restaurar`); `hashes` solo si la restauración de prueba diera falsas alarmas |
+   | `RESPALDO_RETENCION` | vacía o `simular` (solo escribe en el log qué borraría), `aplicar` (borra) o `apagada`. Empieza en `simular`: pasar a `aplicar` lo decide Crimson después de leer el log (sección "Retención") |
 
    Nada más: **no** `FISCAL_KEYS` ni ninguna `HACIENDA_*` (el respaldo lleva el texto cifrado de las credenciales de
    Hacienda; la llave y el respaldo nunca están en el mismo servicio). El respaldo no descifra nada: el zip lleva los
@@ -213,7 +246,11 @@ Listo cuando: 7 respaldos diarios seguidos en `diario/` y una prueba de restaura
    Las llaves existen en el disco del runner solo durante ese paso: se borran antes de cambiar de commit.
 2. Vuelve al **commit** del respaldo (lo anota el resumen) para restaurar con el mismo esquema, **solo si ese commit
    está en `main`** (código revisado). Si no, restaura con `main`.
-3. `python -m app.tools.restore` en una **Postgres vacía**: inserta todo y compara conteos y hashes de cada tabla.
+3. `python -m app.tools.restore --sin-media` en una **Postgres vacía**: inserta todo y compara conteos y hashes de cada
+   tabla. La multimedia (2.1) está cifrada **solo para los custodios** (la llave de prueba no la abre, a propósito):
+   las filas de `media` se restauran sin bytes y se verifican con el sha256 declarado. Que cada archivo esté en
+   `media/` y coincida lo comprueba el respaldo de cada noche (restaura con la multimedia) y la prueba a mano (sección
+   5, con la llave de un custodio).
 4. Borra lo descifrado del runner, pase lo que pase.
 5. Latido al monitor mensual: `<url>` si salió bien, `<url>/fail` si falló.
 
@@ -302,17 +339,38 @@ Y entonces:
 | `subida: … 403 Forbidden` | la credencial no tiene `PutObject` en ese bucket o prefijo, o alguien quitó `--s3-no-head` del código (4.1) |
 | `configuracion: configuracion de la app invalida: JWT_SECRET: …` | `JWT_SECRET` del servicio `respaldo` ausente, de desarrollo o de menos de 32 caracteres (4.3, paso 5) |
 
-### Retención sugerida
+### Retención
 
 | Tipo | Frecuencia | Se conserva |
 |---|---|---|
-| Diario | todos los días 03:15 | 14 días |
-| Semanal | el del domingo | 8 semanas |
-| Mensual | el del día 1 | 12 meses |
-| Anual | el del 1 de enero | al menos 5 años (registros contables y tributarios; confirmar el plazo con el contador) |
+| Diario | todos los días 03:15 | los 14 más recientes (y nada de menos de 14 días) |
+| Semanal | el del domingo | los 8 más recientes (y nada de menos de 8 semanas) |
+| Mensual | el del día 1 | los 12 más recientes (y nada de menos de 12 meses) |
+| Anual | el del 1 de enero | **nunca se borra** (registros contables y tributarios: al menos 5 años; confirmar con el contador) |
+| `media/` | — | mientras algún respaldo que se conserva lo nombre en su resumen |
 
-Se implementa con reglas de ciclo de vida del bucket por carpeta (`diario/`, `semanal/`, `mensual/`,
-`anual/`): el cron sube el mismo archivo a las carpetas que correspondan según la fecha de Costa Rica.
+Los buckets de Railway **no tienen** reglas de ciclo de vida, versionado ni bloqueo de objetos: la retención la aplica
+el propio cron al final de cada respaldo que salió bien (`app.services.respaldo_retencion`). Reglas de seguridad:
+nunca borra nada de las últimas **48 h** (por el nombre y por la fecha del objeto), siempre deja el más reciente de cada
+carpeta, no toca `anual/` ni nada que no tenga la forma `crimson-AAAAMMDD-HHMMSS.{zip.age,json}` o
+`media/<sha256>.age`, borra cada respaldo entero (primero el `.json`, después el `.age`) y de `media/` solo borra lo que
+ningún respaldo conservado nombra; si el resumen de alguno conservado no se puede leer, esa noche no toca `media/`.
+
+`RESPALDO_RETENCION`:
+
+- `simular` (por defecto, también si está vacía o mal escrita): no borra nada; el log lista
+  `RETENCION simular: borraria <carpeta>/<archivo> (X MB)` por objeto y una línea final
+  `RETENCION simular: borraria N objetos (X MB) · quedan respaldos: diario 14, mensual …, semanal … · media/: N archivos, M en uso`.
+  El mismo resumen queda en `task_run` (`summary.retencion`).
+- `aplicar`: borra lo mismo que lista. Si un borrado falla, se detiene ahí (lo que queda se reintenta la noche siguiente).
+- `apagada`: ni lista.
+- A mano, sin respaldar: `python -m app.tools.respaldo_diario --retencion` (Custom Start Command y una corrida, como el
+  `--revisar` de 4.3).
+
+**Pasar a `aplicar`:** leer el log de 2 o 3 noches en `simular`, confirmar que lo que borraría son solo diarios de más de
+14 días (los semanales y mensuales viejos llegarán cuando pasen sus plazos) y que `media/` aparece "en uso", y entonces
+`RESPALDO_RETENCION=aplicar`. Los respaldos de antes de 12/2026 (formato 1, ≈ 400 MB cada uno con la multimedia dentro)
+son los que más liberan.
 
 Objetivo con esta pauta: se pierde como máximo un día de datos (RPO 24 h) y se recupera en menos de 2 horas
 (RTO), siempre que la prueba de restauración se haga de verdad (4.4 o sección 5).
@@ -329,41 +387,55 @@ Todo en una carpeta de trabajo **fuera del repositorio** (por ejemplo `~/recuper
 descifrado no puede terminar en un commit ni en una imagen de Docker construida desde el repo.
 
 1. **Bajar el último respaldo** del bucket a esa carpeta
-   (`rclone copy respaldo:crimson-respaldos/diario/<último> ~/recuperacion/`).
-2. **Descifrarlo** en una máquina de confianza:
+   (`rclone copy respaldo:crimson-respaldos/diario/<último> ~/recuperacion/`; el `.zip.age` y su `.json`).
+2. **Descifrarlo** en una máquina de confianza con la llave de un **custodio**:
    `age -d -i ~/recuperacion/llave-privada.txt -o ~/recuperacion/crimson.zip ~/recuperacion/crimson.zip.age`
    (la llave sale del gestor de contraseñas solo para esto y se borra al terminar).
 3. **Mismo código que el respaldo:** abrir `manifest.json`, mirar `alembic_revisions` y hacer checkout de un
    commit con esa migración como cabeza (`uv run alembic heads` debe mostrarla).
-4. **Restaurar en una base vacía** (cualquiera de las dos):
+4. **Bajar y descifrar la multimedia** (solo los respaldos de 12/2026 en adelante; con uno anterior dice que no hay
+   nada que bajar). Desde `api/`, con `rclone` configurado con el remoto `respaldo` (credencial de lectura):
+   `uv run python -m app.tools.media_respaldo ~/recuperacion/crimson.zip --dir ~/recuperacion/media --identidad ~/recuperacion/llave-privada.txt --destino respaldo:crimson-respaldos`
+   Lee la lista del zip (id → sha256 → `media/<sha256>.age`), baja cada objeto, lo descifra y comprueba su sha256 y
+   tamaño. Debe terminar con `OK N archivos de multimedia en …`. Se puede cortar y volver a correr (no repite lo que ya
+   está bien). Códigos: 0 bien · 1 configuración · 3 zip dañado o descarga · 4 descifrado o hash distinto.
+5. **Restaurar en una base vacía** (cualquiera de las dos):
    - Local, rápido (desde `api/`):
-     `uv run python -m app.tools.restore ~/recuperacion/crimson.zip --target sqlite:///$HOME/recuperacion/prueba.db`
+     `uv run python -m app.tools.restore ~/recuperacion/crimson.zip --target sqlite:///$HOME/recuperacion/prueba.db --media ~/recuperacion/media`
    - Postgres de prueba (un entorno aparte en Railway o un Postgres local):
-     `uv run python -m app.tools.restore ~/recuperacion/crimson.zip --target postgresql://usuario:clave@host:5432/crimson_prueba`
+     `uv run python -m app.tools.restore ~/recuperacion/crimson.zip --target postgresql://usuario:clave@host:5432/crimson_prueba --media ~/recuperacion/media`
+
+   Con un respaldo anterior a 12/2026 (la multimedia dentro del zip) `--media` sobra. Si falta un archivo en la carpeta,
+   sale con código 8 sin tocar la base. `--sin-media` restaura sin la multimedia (filas sin bytes), como la prueba
+   mensual.
 
    La herramienta: verifica el hash de cada archivo del zip (si alguien lo alteró, se detiene); **se niega**
    si la base destino tiene datos; crea el esquema si no existe; inserta todo en **una sola transacción**
    respetando las llaves foráneas; y al final relee la base y compara conteos y hash de cada tabla.
    Debe terminar con `OK restaurado y verificado`. Cualquier otro final = la prueba falló.
-5. **Probarla funcionando:** levantar la API contra esa base
+6. **Probarla funcionando:** levantar la API contra esa base
    (`DATABASE_URL=sqlite:///$HOME/recuperacion/prueba.db uv run uvicorn app.main:app --port 8099`), entrar con
    un usuario real y revisar: última factura emitida, último pago, una foto de un levantamiento, el reporte
    de vehículos del mes. (Si el respaldo era `--redactar`, las contraseñas no sirven: es lo esperado.)
-6. **Anotar el resultado** en la bitácora de operaciones: fecha, archivo probado, su `sha256`, minutos que
+7. **Anotar el resultado** en la bitácora de operaciones: fecha, archivo probado, su `sha256`, minutos que
    tomó, resultado y quién lo hizo.
-7. **Borrar la carpeta de trabajo** completa: la base de prueba, el zip descifrado y la llave (datos personales).
+8. **Borrar la carpeta de trabajo** completa: la base de prueba, el zip descifrado, la carpeta `media` y la llave
+   (datos personales).
 
 Códigos de salida de `restore`: 0 bien · 2 no existe el archivo · 3 zip dañado o alterado ·
 4 la base destino no está vacía · 5 versión de migración distinta · 6 error al insertar (no quedó nada a medias; el
 mensaje da el tipo, el SQLSTATE y la tabla o restricción, nunca los valores: `--detalle-error` muestra el error completo,
-solo en una máquina de confianza) · 7 la verificación posterior no coincide.
+solo en una máquina de confianza) · 7 la verificación posterior no coincide · 8 el respaldo guarda la multimedia aparte
+y falta (`--media <carpeta>` con todos los archivos, o `--sin-media`).
 
 ## 6. Recuperación real (desastre)
 
 1. Poner la API en mantenimiento (escalar a 0 réplicas) para que nadie escriba en una base a medias.
 2. Crear un Postgres nuevo (no reutilizar el dañado; se conserva para análisis).
 3. Hacer deploy del commit cuya migración coincide con la del respaldo (ver `manifest.json`).
-4. Restaurar: `python -m app.tools.restore crimson.zip --target <DATABASE_URL del Postgres nuevo>`.
+4. Restaurar: bajar y descifrar el zip y su multimedia (sección 5, pasos 1, 2 y 4) y
+   `python -m app.tools.restore crimson.zip --target <DATABASE_URL del Postgres nuevo> --media <carpeta>`. Los archivos
+   quedan en la base (`media.data`); si el bucket de multimedia sigue vivo, las filas `s3` se siguen leyendo de allí.
    Si el esquema ya lo creó `alembic upgrade head` y la migración coincide, también funciona.
 5. Apuntar `DATABASE_URL` de la API y del worker al Postgres nuevo. Si el código actual es más nuevo,
    correr `alembic upgrade head` (el respaldo dejó marcada su migración).
@@ -396,18 +468,19 @@ Cada fila de `media` dice dónde están sus bytes (`media.storage`):
 | copiado y verificado | `s3` | con bytes | bucket (si falla, la base) |
 | liberado | `s3` | `NULL` | solo el bucket |
 
-**Cómo se respaldan los del bucket:** el respaldo diario los **baja del bucket y los mete en el mismo zip**
-(`blobs/media/<id>_data`), verificando el sha256 de su fila. El zip sigue siendo autosuficiente y se restaura igual
-que antes: la fila vuelve con sus bytes en la base y `storage = s3` (si el bucket existe se lee de allí; si no, de la
-base). Se eligió así porque el bucket de Railway **no tiene versionado, ni bloqueo, ni respaldo propio** (un objeto
-borrado no se recupera; un bucket borrado, solo durante 52 h): la copia fuera de Railway tiene que llevar los archivos.
-Consecuencia: el zip diario NO se achica (≈ 230 MB de archivos siguen yendo cifrados al destino); lo que se achica es
-Postgres, sus respaldos nativos de Railway y el `.pgdump`. El `.pgdump` **no** trae los archivos del bucket.
+**Cómo se respaldan los del bucket:** el respaldo diario los **baja del bucket** cada noche, verificando el sha256 de
+su fila (así se entera si alguno desapareció o cambió), los usa para la verificación y sube cifrados a `media/` del
+bucket de respaldos **solo los que todavía no están** (2.1). El bucket de Railway **no tiene versionado, ni bloqueo, ni
+respaldo propio** (un objeto borrado no se recupera; un bucket borrado, solo durante 52 h): por eso la copia de
+respaldo de cada archivo vive aparte y no vence mientras un respaldo conservado la use. Al restaurar (sección 5) la
+fila vuelve con sus bytes en la base y `storage = s3` (si el bucket existe se lee de allí; si no, de la base). El
+`.pgdump` **no** trae los archivos del bucket.
 
 - El servicio `respaldo` necesita las variables del bucket (`BUCKET`, `ENDPOINT`, `ACCESS_KEY_ID`,
   `SECRET_ACCESS_KEY`, `REGION`) como referencias, igual que el api. `--revisar` dice si las ve.
 - Si un archivo del bucket no se pudo bajar o no coincide con su sha256, el respaldo **igual se cifra y se sube**, la
-  corrida termina en falla (código 3, paso "archivos del bucket") y llega el correo con los `media.id`.
+  corrida termina en falla (código 3, paso "archivos del bucket") y llega el correo con los `media.id`. Su copia de
+  `media/` (si ya estaba de una noche anterior) sigue ahí mientras un respaldo conservado la nombre.
   `manifest.json` los lista en `media_problems` (id y motivo, sin nombres).
 - La descarga de datos de una empresa (Ajustes → Exportar) también baja los archivos del bucket.
 
